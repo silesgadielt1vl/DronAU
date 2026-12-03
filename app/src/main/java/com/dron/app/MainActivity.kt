@@ -1,0 +1,855 @@
+package com.dron.app
+
+import android.Manifest
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.SurfaceTexture
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.location.Location
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognizerIntent
+import android.text.InputType
+import android.view.Gravity
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import java.util.Locale
+
+class MainActivity : FragmentActivity() {
+
+    companion object {
+        private const val REQ_AUDIO = 101
+        private const val REQ_GPS_NOTIF = 102
+        private const val REQ_SMS = 103
+        private const val REQ_SPEECH_FALLBACK = 201
+    }
+
+    private val ui = Handler(Looper.getMainLooper())
+    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+    private lateinit var tv: TextureView
+    private lateinit var overlay: OverlayView
+    private lateinit var placeholder: TextView
+    private lateinit var rightPanel: View
+    private lateinit var btnFull: Button
+    private lateinit var btnMic: ImageButton
+    private lateinit var btnMicFull: ImageButton
+    private lateinit var tvEstado: TextView
+    private lateinit var tvPersona: TextView
+    private lateinit var tvVoz: TextView
+    private lateinit var tvGps: TextView
+    private lateinit var btnConn: Button
+    private lateinit var btnVideo: Button
+    private lateinit var btnTakeoff: Button
+    private lateinit var btnLand: Button
+    private lateinit var btnFollow: Button
+
+    private lateinit var cm: ConnectivityManager
+    private var netCb: ConnectivityManager.NetworkCallback? = null
+    private var client: TelloClient? = null
+    @Volatile private var decoder: H264VideoDecoder? = null
+    private var videoStartMs = 0L
+    private var retried = false
+    private val tracker = PersonTracker()
+    private val follow = AutoFollowController()
+
+    private lateinit var biometricGate: BiometricGate
+    private lateinit var voiceManager: VoiceCommandManager
+    private lateinit var gpsManager: GpsLocationManager
+
+    @Volatile private var connected = false
+    private var analyzing = false
+    private var following = false
+    private var detecting = false
+    private var fullscreen = false
+    private var firstFrame = false
+    private var surfaceTex: SurfaceTexture? = null
+    private var pendingVoiceStart = false
+    private var pendingSmsPhone: String? = null
+
+    private val BMP_W = 320
+    private val BMP_H = 240
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+
+        gpsManager = GpsLocationManager(
+            context = this,
+            onLocationUpdated = { loc -> updateGpsLabel(loc) },
+            onDisconnectReport = { report -> ui.post { showDisconnectAlertDialog(report) } }
+        )
+
+        voiceManager = VoiceCommandManager(
+            context = this,
+            onListeningChanged = { listening -> ui.post { updateMicButtons(listening) } },
+            onFeedback = { msg -> ui.post { tvVoz.text = "Voz: $msg" } },
+            onCommand = { action, spoken -> ui.post { executeVoiceAction(action, spoken) } },
+            onFallbackIntent = { intent ->
+                try {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(intent, REQ_SPEECH_FALLBACK)
+                } catch (_: Exception) {
+                    ui.post { tvVoz.text = "Voz: reconocimiento no disponible en este dispositivo" }
+                }
+            }
+        )
+
+        biometricGate = BiometricGate(this) {
+            onAppUnlocked()
+        }
+
+        buildUi()
+
+        // Lanza la verificación de huella apenas inicia la pantalla
+        ui.post { biometricGate.promptFingerprint() }
+    }
+
+    private fun onAppUnlocked() {
+        requestGpsAndNotificationPermissions()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (!biometricGate.isUnlocked) {
+            moveTaskToBack(true)
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        }
+    }
+
+    // ---------------------------------------------------------------- UI
+
+    private fun rounded(color: Int, radius: Int, stroke: Int = 0): GradientDrawable =
+        GradientDrawable().apply {
+            cornerRadius = dp(radius).toFloat()
+            setColor(color)
+            if (stroke != 0) setStroke(dp(2), stroke)
+        }
+
+    private fun makeBtn(text: String, bg: Int, stroke: Int = 0): Button = Button(this).apply {
+        this.text = text
+        setTextColor(Color.WHITE)
+        isAllCaps = true
+        textSize = 14f
+        typeface = Typeface.DEFAULT_BOLD
+        stateListAnimator = null
+        background = rounded(bg, 28, stroke)
+        layoutParams = LinearLayout.LayoutParams(MATCH, dp(52)).apply { topMargin = dp(10) }
+    }
+
+    private fun makeMicButton(sizeDp: Int): ImageButton = ImageButton(this).apply {
+        setImageResource(R.drawable.ic_mic)
+        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        val pad = dp(sizeDp / 4)
+        setPadding(pad, pad, pad, pad)
+        contentDescription = "Comando por voz"
+        background = rounded(Color.parseColor("#0277BD"), sizeDp / 2)
+        setOnClickListener { onMicPressed() }
+    }
+
+    private fun makeText(t: String, size: Float, color: Int): TextView = TextView(this).apply {
+        text = t
+        textSize = size
+        setTextColor(color)
+    }
+
+    private fun buildUi() {
+        val outerRoot = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#1E1A19"))
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#1E1A19"))
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+
+        // ---- Panel de video
+        val videoCard = FrameLayout(this).apply {
+            background = rounded(Color.BLACK, 28, Color.parseColor("#3A3433"))
+            layoutParams = LinearLayout.LayoutParams(0, MATCH, 3f)
+        }
+        tv = TextureView(this)
+        tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { surfaceTex = st }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { surfaceTex = null; return true }
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
+        videoCard.addView(tv, FrameLayout.LayoutParams(MATCH, MATCH).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
+
+        placeholder = TextView(this).apply {
+            text = "DJI TELLO\n\nConectate al dron y luego iniciá el análisis de video."
+            setTextColor(Color.parseColor("#C9C4C2"))
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.BLACK)
+            setPadding(dp(32), dp(32), dp(32), dp(32))
+        }
+        videoCard.addView(placeholder, FrameLayout.LayoutParams(MATCH, MATCH).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
+
+        overlay = OverlayView(this)
+        videoCard.addView(overlay, FrameLayout.LayoutParams(MATCH, MATCH).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
+
+        // Barra flotante superior derecha en el panel de video (Micrófono en pantalla completa + Pantalla completa)
+        val topVideoActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        btnMicFull = makeMicButton(44).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(10) }
+        }
+        topVideoActions.addView(btnMicFull)
+
+        btnFull = Button(this).apply {
+            text = "⛶  Pantalla completa"
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            textSize = 13f
+            stateListAnimator = null
+            background = rounded(Color.parseColor("#0277BD"), 24)
+            setPadding(dp(14), 0, dp(14), 0)
+            setOnClickListener { toggleFullscreen() }
+        }
+        topVideoActions.addView(btnFull, LinearLayout.LayoutParams(WRAP, dp(44)))
+
+        videoCard.addView(topVideoActions, FrameLayout.LayoutParams(WRAP, WRAP).apply {
+            gravity = Gravity.TOP or Gravity.END
+            topMargin = dp(14)
+            rightMargin = dp(14)
+        })
+        root.addView(videoCard)
+
+        // ---- Panel de control
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#272221"), 28)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(ImageView(this).apply {
+            setImageResource(R.drawable.logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(12) })
+        header.addView(makeText("Dron V5", 26f, Color.WHITE).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
+        })
+        // Botón superior con ícono de micrófono para comandos por voz
+        btnMic = makeMicButton(46).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+        }
+        header.addView(btnMic)
+        panel.addView(header)
+
+        val statusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#332D2C"), 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) }
+        }
+        tvEstado = makeText("Estado: desconectado", 15f, Color.WHITE)
+        tvPersona = makeText("Persona: sin análisis", 13f, Color.parseColor("#A9A3A1"))
+        tvVoz = makeText("Voz: tocá el micrófono para dar un comando", 12f, Color.parseColor("#81D4FA"))
+        tvGps = makeText("GPS: esperando permisos…", 12f, Color.parseColor("#A5D6A7"))
+        statusCard.addView(tvEstado)
+        statusCard.addView(tvPersona)
+        statusCard.addView(tvVoz)
+        statusCard.addView(tvGps)
+
+        val gpsActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) }
+        }
+        val btnGpsConfig = Button(this).apply {
+            text = "GPS: Config. SMS / Última posición"
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            textSize = 11f
+            stateListAnimator = null
+            background = rounded(Color.parseColor("#453E3C"), 14)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(MATCH, dp(32))
+            setOnClickListener { showGpsConfigDialog() }
+        }
+        gpsActionRow.addView(btnGpsConfig)
+        statusCard.addView(gpsActionRow)
+        panel.addView(statusCard)
+
+        btnConn = makeBtn("CONECTAR AL TELLO", Color.parseColor("#3F8B4C"))
+        btnVideo = makeBtn("INICIAR ANÁLISIS DE VIDEO", Color.parseColor("#0277BD"))
+        btnTakeoff = makeBtn("DESPEGAR", Color.parseColor("#3F8B4C"))
+        btnLand = makeBtn("ATERRIZAR", Color.parseColor("#8A7B33"))
+        btnFollow = makeBtn("SEGUIMIENTO AUTOMÁTICO: OFF", Color.parseColor("#201C1B"), Color.parseColor("#8A7B33"))
+        panel.addView(btnConn)
+        panel.addView(btnVideo)
+        panel.addView(btnTakeoff)
+        panel.addView(btnLand)
+        panel.addView(btnFollow)
+
+        panel.addView(makeText(
+            "Comandos de voz: tocá el micrófono arriba y decí \"conectar\", \"iniciar video\", \"detener video\", \"despegar\", \"aterrizar\", \"seguimiento\" o \"pantalla completa\".",
+            12f, Color.parseColor("#B5AEAC")
+        ).apply { setPadding(dp(4), dp(12), dp(4), 0) })
+        panel.addView(makeText(
+            "GPS: al cortarse la conexión con el dron, se guardan y envían automáticamente las coordenadas de su última ubicación.",
+            12f, Color.parseColor("#B5AEAC")
+        ).apply { setPadding(dp(4), dp(8), dp(4), 0) })
+        panel.addView(makeText(
+            "Asegurate de estar conectado al Wi-Fi del Tello (TELLO-XXXXXX) y que Android mantenga la conexión sin internet.",
+            12f, Color.parseColor("#B5AEAC")
+        ).apply { setPadding(dp(4), dp(8), dp(4), 0) })
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = false
+            addView(panel, ViewGroup.LayoutParams(MATCH, WRAP))
+            layoutParams = LinearLayout.LayoutParams(0, MATCH, 2f).apply { leftMargin = dp(20) }
+        }
+        rightPanel = scroll
+        root.addView(scroll)
+
+        outerRoot.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
+        // Pantalla de bloqueo biométrico por encima de toda la interfaz
+        outerRoot.addView(biometricGate.buildOverlayView())
+
+        setContentView(outerRoot)
+
+        btnConn.setOnClickListener { onConnect() }
+        btnVideo.setOnClickListener { if (analyzing) stopVideo() else onStartVideo() }
+        btnTakeoff.setOnClickListener { onTakeoff() }
+        btnLand.setOnClickListener { onLand() }
+        btnFollow.setOnClickListener { toggleFollow() }
+    }
+
+    private fun toggleFullscreen() {
+        fullscreen = !fullscreen
+        rightPanel.visibility = if (fullscreen) View.GONE else View.VISIBLE
+        btnMicFull.visibility = if (fullscreen) View.VISIBLE else View.GONE
+        btnFull.text = if (fullscreen) "✕  Salir de pantalla completa" else "⛶  Pantalla completa"
+    }
+
+    private fun setStatus(s: String) = ui.post { tvEstado.text = "Estado: $s" }
+
+    // ---------------------------------------------------------------- Voz
+
+    private fun onMicPressed() {
+        if (!biometricGate.isUnlocked) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingVoiceStart = true
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO)
+            return
+        }
+        voiceManager.toggleListening()
+    }
+
+    private fun updateMicButtons(listening: Boolean) {
+        val color = if (listening) Color.parseColor("#D32F2F") else Color.parseColor("#0277BD")
+        val stroke = if (listening) Color.WHITE else 0
+        btnMic.background = rounded(color, 23, stroke)
+        btnMicFull.background = rounded(color, 22, stroke)
+    }
+
+    private fun executeVoiceAction(action: VoiceAction, spoken: String) {
+        tvVoz.text = "Voz: \"$spoken\" → ${action.label}"
+        when (action) {
+            VoiceAction.CONNECT -> if (btnConn.isEnabled) onConnect()
+            VoiceAction.START_VIDEO -> if (!analyzing && btnVideo.isEnabled) onStartVideo()
+            VoiceAction.STOP_VIDEO -> if (analyzing) stopVideo()
+            VoiceAction.VIDEO_TOGGLE -> if (analyzing) stopVideo() else if (btnVideo.isEnabled) onStartVideo()
+            VoiceAction.TAKEOFF -> onTakeoff()
+            VoiceAction.LAND -> onLand()
+            VoiceAction.FOLLOW_ON -> if (!following) toggleFollow()
+            VoiceAction.FOLLOW_OFF -> if (following) toggleFollow()
+            VoiceAction.FOLLOW_TOGGLE -> toggleFollow()
+            VoiceAction.FULLSCREEN_EXIT -> if (fullscreen) toggleFullscreen()
+            VoiceAction.FULLSCREEN_TOGGLE -> toggleFullscreen()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SPEECH_FALLBACK && resultCode == RESULT_OK) {
+            val matches = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
+            voiceManager.handleResults(matches)
+        }
+    }
+
+    // ---------------------------------------------------------------- GPS y Permisos
+
+    private fun requestGpsAndNotificationPermissions() {
+        val needed = mutableListOf<String>()
+        if (!gpsManager.hasLocationPermission()) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needed.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, needed.toTypedArray(), REQ_GPS_NOTIF)
+        } else {
+            gpsManager.startTracking()
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        when (requestCode) {
+            REQ_AUDIO -> {
+                if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                    if (pendingVoiceStart) {
+                        pendingVoiceStart = false
+                        voiceManager.startListening()
+                    }
+                } else {
+                    pendingVoiceStart = false
+                    tvVoz.text = "Voz: permiso de micrófono denegado"
+                }
+            }
+            REQ_GPS_NOTIF -> {
+                if (gpsManager.hasLocationPermission()) {
+                    gpsManager.startTracking()
+                } else {
+                    tvGps.text = "GPS: permiso de ubicación denegado"
+                }
+            }
+            REQ_SMS -> {
+                val phone = pendingSmsPhone
+                pendingSmsPhone = null
+                if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED && phone != null) {
+                    gpsManager.setEmergencyPhone(phone)
+                    updateGpsLabel(gpsManager.lastLocation)
+                }
+            }
+        }
+    }
+
+    private fun updateGpsLabel(loc: Location?) = ui.post {
+        val phoneTag = if (gpsManager.getEmergencyPhone().isNotEmpty()) " • SMS ON" else ""
+        if (loc != null) {
+            val acc = if (loc.hasAccuracy()) " (±${loc.accuracy.toInt()}m)" else ""
+            tvGps.text = String.format(
+                Locale.US,
+                "GPS: %.5f, %.5f%s%s",
+                loc.latitude, loc.longitude, acc, phoneTag
+            )
+            tvGps.setTextColor(Color.parseColor("#A5D6A7"))
+        } else if (!gpsManager.hasLocationPermission()) {
+            tvGps.text = "GPS: falta permiso de ubicación"
+            tvGps.setTextColor(Color.parseColor("#FFB74D"))
+        } else if (!gpsManager.isGpsEnabled()) {
+            tvGps.text = "GPS: desactivado en el celular"
+            tvGps.setTextColor(Color.parseColor("#FFB74D"))
+        } else {
+            tvGps.text = "GPS: buscando satélites…$phoneTag"
+            tvGps.setTextColor(Color.parseColor("#C9C4C2"))
+        }
+    }
+
+    private fun showGpsConfigDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        val currentLoc = gpsManager.lastLocation
+        val liveStr = if (currentLoc != null) {
+            String.format(Locale.US, "Ubicación actual:\n%.6f, %.6f", currentLoc.latitude, currentLoc.longitude)
+        } else {
+            "Ubicación actual: buscando señal GPS…"
+        }
+        box.addView(TextView(this).apply {
+            text = "$liveStr\n\nNúmero opcional para enviar SMS automático cuando se corte la conexión con el dron (dejalo vacío si solo querés alerta y compartir):"
+            textSize = 13f
+        })
+        val input = EditText(this).apply {
+            hint = "Ej: +5491112345678"
+            inputType = InputType.TYPE_CLASS_PHONE
+            setText(gpsManager.getEmergencyPhone())
+        }
+        box.addView(input)
+
+        val lastLost = gpsManager.getSavedLastLostReport()
+        if (lastLost != null) {
+            box.addView(TextView(this).apply {
+                text = "\nÚltima desconexión guardada:\n${lastLost.coordsText()} (${lastLost.timestampText})"
+                textSize = 12f
+            })
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("GPS y Alerta de Desconexión")
+            .setView(box)
+            .setPositiveButton("Guardar") { _, _ ->
+                val phone = input.text.toString().trim()
+                if (phone.isEmpty()) {
+                    gpsManager.setEmergencyPhone("")
+                    updateGpsLabel(gpsManager.lastLocation)
+                } else if (gpsManager.hasSmsPermission()) {
+                    gpsManager.setEmergencyPhone(phone)
+                    updateGpsLabel(gpsManager.lastLocation)
+                } else {
+                    pendingSmsPhone = phone
+                    gpsManager.setEmergencyPhone(phone)
+                    ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.SEND_SMS), REQ_SMS)
+                }
+            }
+            .setNegativeButton("Cerrar", null)
+
+        if (lastLost != null) {
+            builder.setNeutralButton("Ver última en Mapa") { _, _ ->
+                gpsManager.openInMaps(lastLost)
+            }
+        }
+        builder.show()
+    }
+
+    private fun showDisconnectAlertDialog(report: DisconnectReport) {
+        if (isFinishing || isDestroyed) return
+        val extraSms = when {
+            report.smsSentTo != null -> "\n\nSMS enviado automáticamente a: ${report.smsSentTo}"
+            report.smsError != null -> "\n\nAviso SMS: ${report.smsError}"
+            else -> ""
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Conexión cortada con el dron")
+            .setMessage(report.shareMessage() + extraSms)
+            .setNegativeButton("Cerrar", null)
+            .setNeutralButton("Enviar / Compartir") { _, _ ->
+                gpsManager.shareCoordinates(report)
+            }
+        if (report.latitude != null && report.longitude != null) {
+            builder.setPositiveButton("Abrir en Mapa") { _, _ ->
+                gpsManager.openInMaps(report)
+            }
+        }
+        builder.show()
+    }
+
+    // ---------------------------------------------------------------- Red
+
+    /** Vincula el proceso a la red Wi-Fi del Tello (aunque no tenga internet). */
+    private fun bindToWifi(done: (Network?) -> Unit) {
+        netCb?.let { try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {} }
+        var finished = false
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                cm.bindProcessToNetwork(network)
+                if (!finished) { finished = true; ui.post { done(network) } }
+            }
+            override fun onUnavailable() {
+                if (!finished) { finished = true; ui.post { done(null) } }
+            }
+            override fun onLost(network: Network) {
+                if (connected) {
+                    ui.post { handleConnectionLost("Se perdió la conexión Wi-Fi con el dron") }
+                }
+            }
+        }
+        netCb = cb
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        try {
+            cm.requestNetwork(req, cb, 6000)
+        } catch (e: Exception) {
+            if (!finished) { finished = true; done(null) }
+        }
+    }
+
+    private fun onConnect() {
+        btnConn.isEnabled = false
+        setStatus("Conectando…")
+        bindToWifi { net ->
+            Thread {
+                connected = false
+                client?.close()
+                val c = TelloClient(net)
+                val ok = try { c.open(); c.handshake() } catch (e: Exception) { false }
+                ui.post {
+                    btnConn.isEnabled = true
+                    if (ok) {
+                        client = c
+                        connected = true
+                        setStatus("Conectado al Tello")
+                        c.startConnectionMonitor {
+                            ui.post { handleConnectionLost("El dron dejó de responder") }
+                        }
+                    } else {
+                        c.close()
+                        connected = false
+                        setStatus("No se pudo conectar" + if (net == null) " (sin Wi-Fi del Tello)" else "")
+                    }
+                }
+            }.start()
+        }
+    }
+
+    /** Se dispara cuando se corta la conexión con el dron (por Wi-Fi o pérdida de respuesta). */
+    private fun handleConnectionLost(reason: String) {
+        if (!connected) return
+        connected = false
+
+        val lastBat = client?.lastBattery
+        val lastH = client?.lastHeightCm
+
+        following = false
+        follow.reset()
+        updateFollowButton()
+
+        if (analyzing) {
+            analyzing = false
+            firstFrame = false
+            decoder?.stop()
+            decoder = null
+            placeholder.visibility = View.VISIBLE
+            overlay.setBox(null, BMP_W, BMP_H)
+            btnVideo.text = "INICIAR ANÁLISIS DE VIDEO"
+            tvPersona.text = "Persona: sin análisis"
+        }
+
+        client?.close()
+        client = null
+
+        // Liberamos el enlace a la red Wi-Fi caída para que el teléfono recupere datos/red
+        try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
+
+        setStatus("Desconectado ($reason) — enviando GPS")
+        gpsManager.onDroneDisconnected(reason, lastBat, lastH)
+    }
+
+    // ---------------------------------------------------------------- Video + análisis
+
+    private fun createDecoder(): H264VideoDecoder = H264VideoDecoder().apply {
+        onFirstFrame = {
+            ui.post {
+                firstFrame = true
+                placeholder.visibility = View.GONE
+                setStatus("Video en vivo")
+            }
+        }
+        onError = { msg -> setStatus("Error de video: $msg") }
+    }
+
+    private fun onStartVideo() {
+        val c = client
+        if (!connected || c == null) { setStatus("Primero conectá al Tello"); return }
+        val st = surfaceTex ?: tv.surfaceTexture
+        if (st == null) { setStatus("Superficie de video no lista"); return }
+        btnVideo.isEnabled = false
+        setStatus("Activando cámara…")
+        // 1) Receptor UDP y decoder listos ANTES de pedir el video (así no se pierde el primer keyframe)
+        try {
+            startVideo(c, st)
+        } catch (e: Exception) {
+            btnVideo.isEnabled = true
+            setStatus("Error de video: ${e.message}")
+            return
+        }
+        // 2) Recién ahora se enciende el stream
+        Thread {
+            var ok = c.sendWait("streamon", 5000)
+            if (!ok) ok = c.sendWait("streamon", 5000)
+            ui.post {
+                btnVideo.isEnabled = true
+                if (!ok) {
+                    stopVideo()
+                    setStatus("No se pudo activar la cámara")
+                }
+            }
+        }.start()
+    }
+
+    private fun startVideo(c: TelloClient, st: SurfaceTexture) {
+        val d = createDecoder()
+        d.start(st)
+        decoder = d
+        c.startVideo { f -> decoder?.feed(f) }
+        analyzing = true
+        firstFrame = false
+        retried = false
+        videoStartMs = System.currentTimeMillis()
+        btnVideo.text = "DETENER ANÁLISIS DE VIDEO"
+        tvPersona.text = "Persona: buscando…"
+        ui.removeCallbacks(analysisRunnable)
+        ui.post(analysisRunnable)
+    }
+
+    private fun stopVideo() {
+        analyzing = false
+        firstFrame = false
+        client?.let {
+            it.stopVideo()
+            it.sendAsync("streamoff")
+            it.setRc(0, 0, 0, 0)
+        }
+        decoder?.stop()
+        decoder = null
+        placeholder.visibility = View.VISIBLE
+        overlay.setBox(null, BMP_W, BMP_H)
+        btnVideo.text = "INICIAR ANÁLISIS DE VIDEO"
+        tvPersona.text = "Persona: sin análisis"
+        if (connected) setStatus("Conectado al Tello")
+    }
+
+    private val analysisRunnable = object : Runnable {
+        override fun run() {
+            if (!analyzing) return
+            if (!firstFrame) {
+                val c = client
+                val pk = c?.videoPackets ?: 0L
+                val el = System.currentTimeMillis() - videoStartMs
+                if (pk == 0L && el > 4000) {
+                    tvEstado.text = "Estado: sin paquetes de video (puerto 11111). Revisá el Wi-Fi del Tello"
+                } else {
+                    tvEstado.text = "Estado: esperando video… paquetes: $pk"
+                }
+                // Si llegan paquetes pero no se muestra nada, se reinicia el decoder una vez
+                if (pk > 50 && el > 5000 && !retried) {
+                    retried = true
+                    val st = tv.surfaceTexture
+                    if (st != null) {
+                        try {
+                            decoder?.stop()
+                            val d = createDecoder()
+                            d.start(st)
+                            decoder = d
+                        } catch (e: Exception) {
+                            tvEstado.text = "Estado: error de video: ${e.message}"
+                        }
+                    }
+                }
+            }
+            if (tv.isAvailable && firstFrame && !detecting) {
+                val bmp = tv.getBitmap(BMP_W, BMP_H)
+                if (bmp != null) {
+                    detecting = true
+                    tracker.analyze(bmp) { rect ->
+                        detecting = false
+                        bmp.recycle()
+                        if (analyzing) onPerson(rect)
+                    }
+                }
+            }
+            ui.postDelayed(this, 120)
+        }
+    }
+
+    private fun onPerson(rect: android.graphics.Rect?) {
+        overlay.setBox(rect, BMP_W, BMP_H)
+        tvPersona.text = if (rect != null) "Persona: detectada" else "Persona: no detectada"
+        val c = client ?: return
+        if (following) {
+            val (up, yaw) = follow.compute(rect, BMP_W, BMP_H)
+            c.setRc(0, 0, up, yaw)
+        }
+    }
+
+    // ---------------------------------------------------------------- Vuelo
+
+    private fun onTakeoff() {
+        val c = client
+        if (!connected || c == null) { setStatus("Primero conectá al Tello"); return }
+        setStatus("Despegando…")
+        Thread {
+            val ok = c.takeoff()
+            setStatus(if (ok) "En vuelo" else "Error al despegar")
+        }.start()
+    }
+
+    private fun onLand() {
+        val c = client
+        if (!connected || c == null) { setStatus("Primero conectá al Tello"); return }
+        following = false
+        updateFollowButton()
+        follow.reset()
+        setStatus("Aterrizando…")
+        Thread {
+            val ok = c.land()
+            setStatus(if (ok) "Aterrizado" else "Error al aterrizar")
+        }.start()
+    }
+
+    private fun toggleFollow() {
+        if (!following && !analyzing) {
+            setStatus("Iniciá el análisis de video primero")
+            return
+        }
+        following = !following
+        follow.reset()
+        if (!following) client?.setRc(0, 0, 0, 0)
+        updateFollowButton()
+    }
+
+    private fun updateFollowButton() {
+        btnFollow.text = "SEGUIMIENTO AUTOMÁTICO: " + if (following) "ON" else "OFF"
+        btnFollow.background = rounded(
+            if (following) Color.parseColor("#3F8B4C") else Color.parseColor("#201C1B"),
+            28, Color.parseColor("#8A7B33")
+        )
+    }
+
+    // ---------------------------------------------------------------- Ciclo de vida
+
+    override fun onDestroy() {
+        super.onDestroy()
+        connected = false
+        analyzing = false
+        ui.removeCallbacksAndMessages(null)
+        biometricGate.destroy()
+        voiceManager.destroy()
+        gpsManager.stopTracking()
+        client?.setRc(0, 0, 0, 0)
+        decoder?.stop()
+        client?.close()
+        netCb?.let { try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {} }
+        try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
+    }
+}
