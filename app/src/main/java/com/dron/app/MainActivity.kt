@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
@@ -23,6 +24,8 @@ import android.view.Gravity
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
@@ -54,9 +57,12 @@ class MainActivity : FragmentActivity() {
     private lateinit var overlay: OverlayView
     private lateinit var placeholder: TextView
     private lateinit var rightPanel: View
+    private lateinit var topVideoActions: LinearLayout
     private lateinit var btnFull: Button
+    private lateinit var btnLandQuick: Button
     private lateinit var btnMic: ImageButton
     private lateinit var btnMicFull: ImageButton
+    private lateinit var confirmFollowBanner: LinearLayout
     private lateinit var tvEstado: TextView
     private lateinit var tvPersona: TextView
     private lateinit var tvVoz: TextView
@@ -91,14 +97,32 @@ class MainActivity : FragmentActivity() {
     private var pendingVoiceStart = false
     private var pendingSmsPhone: String? = null
 
-    private val BMP_W = 320
-    private val BMP_H = 240
+    // Confirmación de seguimiento al detectar persona
+    private var followPromptVisible = false
+    private var followPromptDismissed = false
+    private var consecutivePersonFrames = 0
+    private var lastPersonSeenMs = 0L
+
+    // Bitmap reutilizable liviano (240x180) para no frenar el video en la GPU
+    private val BMP_W = 240
+    private val BMP_H = 180
+    private var analysisBitmap: Bitmap? = null
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        @Suppress("DEPRECATION")
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_FULLSCREEN
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
 
         gpsManager = GpsLocationManager(
@@ -127,12 +151,14 @@ class MainActivity : FragmentActivity() {
         }
 
         buildUi()
+        applyImmersiveFullscreen()
 
         // Lanza la verificación de huella apenas inicia la pantalla
         ui.post { biometricGate.promptFingerprint() }
     }
 
     private fun onAppUnlocked() {
+        applyImmersiveFullscreen()
         requestGpsAndNotificationPermissions()
     }
 
@@ -148,11 +174,27 @@ class MainActivity : FragmentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
+        if (hasFocus) applyImmersiveFullscreen()
+    }
+
+    /** Oculta barra de estado y barra de navegación para cámara 100% pantalla completa sin bordes. */
+    private fun applyImmersiveFullscreen() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.let { ctrl ->
+                ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                ctrl.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
             @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
         }
     }
 
@@ -169,11 +211,11 @@ class MainActivity : FragmentActivity() {
         this.text = text
         setTextColor(Color.WHITE)
         isAllCaps = true
-        textSize = 14f
+        textSize = 13f
         typeface = Typeface.DEFAULT_BOLD
         stateListAnimator = null
-        background = rounded(bg, 28, stroke)
-        layoutParams = LinearLayout.LayoutParams(MATCH, dp(52)).apply { topMargin = dp(10) }
+        background = rounded(bg, 26, stroke)
+        layoutParams = LinearLayout.LayoutParams(MATCH, dp(48)).apply { topMargin = dp(8) }
     }
 
     private fun makeMicButton(sizeDp: Int): ImageButton = ImageButton(this).apply {
@@ -193,21 +235,12 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun buildUi() {
+        // Contenedor raíz 100% pantalla completa, fondo negro y 0 bordes alrededor de la cámara
         val outerRoot = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#1E1A19"))
+            setBackgroundColor(Color.BLACK)
         }
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#1E1A19"))
-            setPadding(dp(24), dp(24), dp(24), dp(24))
-        }
-
-        // ---- Panel de video
-        val videoCard = FrameLayout(this).apply {
-            background = rounded(Color.BLACK, 28, Color.parseColor("#3A3433"))
-            layoutParams = LinearLayout.LayoutParams(0, MATCH, 3f)
-        }
+        // ---- Cámara a pantalla completa real (sin márgenes ni marcos)
         tv = TextureView(this)
         tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { surfaceTex = st }
@@ -215,7 +248,7 @@ class MainActivity : FragmentActivity() {
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { surfaceTex = null; return true }
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
         }
-        videoCard.addView(tv, FrameLayout.LayoutParams(MATCH, MATCH).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
+        outerRoot.addView(tv, FrameLayout.LayoutParams(MATCH, MATCH))
 
         placeholder = TextView(this).apply {
             text = "DJI TELLO\n\nConectate al dron y luego iniciá el análisis de video."
@@ -225,21 +258,76 @@ class MainActivity : FragmentActivity() {
             setBackgroundColor(Color.BLACK)
             setPadding(dp(32), dp(32), dp(32), dp(32))
         }
-        videoCard.addView(placeholder, FrameLayout.LayoutParams(MATCH, MATCH).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
+        outerRoot.addView(placeholder, FrameLayout.LayoutParams(MATCH, MATCH))
 
         overlay = OverlayView(this)
-        videoCard.addView(overlay, FrameLayout.LayoutParams(MATCH, MATCH).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
+        outerRoot.addView(overlay, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // Barra flotante superior derecha en el panel de video (Micrófono en pantalla completa + Pantalla completa)
-        val topVideoActions = LinearLayout(this).apply {
+        // ---- Barra flotante de confirmación cuando se detecta una persona
+        confirmFollowBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.parseColor("#E61E1A19"), 24, Color.parseColor("#4CAF50"))
+            setPadding(dp(16), dp(10), dp(12), dp(10))
+            visibility = View.GONE
+        }
+        confirmFollowBanner.addView(makeText("Persona detectada — ¿Seguir automáticamente?", 14f, Color.WHITE).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(WRAP, WRAP).apply { rightMargin = dp(12) }
+        })
+        val btnConfirmYes = Button(this).apply {
+            text = "SÍ, SEGUIR"
+            setTextColor(Color.WHITE)
+            isAllCaps = true
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            stateListAnimator = null
+            background = rounded(Color.parseColor("#3F8B4C"), 20)
+            setPadding(dp(14), 0, dp(14), 0)
+            setOnClickListener { confirmAutoFollow(true) }
+        }
+        val btnConfirmNo = Button(this).apply {
+            text = "NO"
+            setTextColor(Color.WHITE)
+            isAllCaps = true
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            stateListAnimator = null
+            background = rounded(Color.parseColor("#554D4B"), 20)
+            setPadding(dp(14), 0, dp(14), 0)
+            setOnClickListener { confirmAutoFollow(false) }
+        }
+        confirmFollowBanner.addView(btnConfirmYes, LinearLayout.LayoutParams(WRAP, dp(38)).apply { rightMargin = dp(8) })
+        confirmFollowBanner.addView(btnConfirmNo, LinearLayout.LayoutParams(WRAP, dp(38)))
+        outerRoot.addView(confirmFollowBanner, FrameLayout.LayoutParams(WRAP, WRAP).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            bottomMargin = dp(18)
+        })
+
+        // ---- Barra flotante superior (Mic + Aterrizar rápido + Botón Pantalla completa / Controles)
+        topVideoActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        btnMicFull = makeMicButton(44).apply {
+        btnMicFull = makeMicButton(42).apply {
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(10) }
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { rightMargin = dp(8) }
         }
         topVideoActions.addView(btnMicFull)
+
+        btnLandQuick = Button(this).apply {
+            text = "ATERRIZAR"
+            setTextColor(Color.WHITE)
+            isAllCaps = true
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            stateListAnimator = null
+            background = rounded(Color.parseColor("#B71C1C"), 22)
+            setPadding(dp(14), 0, dp(14), 0)
+            visibility = View.GONE
+            setOnClickListener { onLand() }
+        }
+        topVideoActions.addView(btnLandQuick, LinearLayout.LayoutParams(WRAP, dp(42)).apply { rightMargin = dp(8) })
 
         btnFull = Button(this).apply {
             text = "⛶  Pantalla completa"
@@ -247,24 +335,23 @@ class MainActivity : FragmentActivity() {
             isAllCaps = false
             textSize = 13f
             stateListAnimator = null
-            background = rounded(Color.parseColor("#0277BD"), 24)
+            background = rounded(Color.parseColor("#CC0277BD"), 22)
             setPadding(dp(14), 0, dp(14), 0)
             setOnClickListener { toggleFullscreen() }
         }
-        topVideoActions.addView(btnFull, LinearLayout.LayoutParams(WRAP, dp(44)))
+        topVideoActions.addView(btnFull, LinearLayout.LayoutParams(WRAP, dp(42)))
 
-        videoCard.addView(topVideoActions, FrameLayout.LayoutParams(WRAP, WRAP).apply {
-            gravity = Gravity.TOP or Gravity.END
-            topMargin = dp(14)
-            rightMargin = dp(14)
+        outerRoot.addView(topVideoActions, FrameLayout.LayoutParams(WRAP, WRAP).apply {
+            gravity = Gravity.TOP or Gravity.START
+            topMargin = dp(12)
+            leftMargin = dp(12)
         })
-        root.addView(videoCard)
 
-        // ---- Panel de control
+        // ---- Panel de control superpuesto a la derecha (semitransparente, se oculta por completo en pantalla completa)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(Color.parseColor("#272221"), 28)
-            setPadding(dp(18), dp(16), dp(18), dp(16))
+            setBackgroundColor(Color.parseColor("#DD1E1A19"))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -273,28 +360,27 @@ class MainActivity : FragmentActivity() {
         header.addView(ImageView(this).apply {
             setImageResource(R.drawable.logo)
             scaleType = ImageView.ScaleType.FIT_CENTER
-        }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(12) })
-        header.addView(makeText("Dron V5", 26f, Color.WHITE).apply {
+        }, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(10) })
+        header.addView(makeText("Dron V5", 24f, Color.WHITE).apply {
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
         })
-        // Botón superior con ícono de micrófono para comandos por voz
-        btnMic = makeMicButton(46).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+        btnMic = makeMicButton(44).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
         }
         header.addView(btnMic)
         panel.addView(header)
 
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(Color.parseColor("#332D2C"), 16)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) }
+            background = rounded(Color.parseColor("#332D2C"), 14)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) }
         }
-        tvEstado = makeText("Estado: desconectado", 15f, Color.WHITE)
-        tvPersona = makeText("Persona: sin análisis", 13f, Color.parseColor("#A9A3A1"))
-        tvVoz = makeText("Voz: tocá el micrófono para dar un comando", 12f, Color.parseColor("#81D4FA"))
-        tvGps = makeText("GPS: esperando permisos…", 12f, Color.parseColor("#A5D6A7"))
+        tvEstado = makeText("Estado: desconectado", 14f, Color.WHITE)
+        tvPersona = makeText("Persona: sin análisis", 12f, Color.parseColor("#A9A3A1"))
+        tvVoz = makeText("Voz: tocá el micrófono para dar un comando", 11.5f, Color.parseColor("#81D4FA"))
+        tvGps = makeText("GPS: esperando permisos…", 11.5f, Color.parseColor("#A5D6A7"))
         statusCard.addView(tvEstado)
         statusCard.addView(tvPersona)
         statusCard.addView(tvVoz)
@@ -332,27 +418,23 @@ class MainActivity : FragmentActivity() {
         panel.addView(btnFollow)
 
         panel.addView(makeText(
-            "Comandos de voz: tocá el micrófono arriba y decí \"conectar\", \"iniciar video\", \"detener video\", \"despegar\", \"aterrizar\", \"seguimiento\" o \"pantalla completa\".",
-            12f, Color.parseColor("#B5AEAC")
-        ).apply { setPadding(dp(4), dp(12), dp(4), 0) })
+            "Seguimiento activo: al confirmar, el dron gira, se desplaza lateralmente, ajusta altura y avanza o retrocede siguiendo a la persona.",
+            11.5f, Color.parseColor("#B5AEAC")
+        ).apply { setPadding(dp(4), dp(10), dp(4), 0) })
         panel.addView(makeText(
-            "GPS: al cortarse la conexión con el dron, se guardan y envían automáticamente las coordenadas de su última ubicación.",
-            12f, Color.parseColor("#B5AEAC")
-        ).apply { setPadding(dp(4), dp(8), dp(4), 0) })
-        panel.addView(makeText(
-            "Asegurate de estar conectado al Wi-Fi del Tello (TELLO-XXXXXX) y que Android mantenga la conexión sin internet.",
-            12f, Color.parseColor("#B5AEAC")
-        ).apply { setPadding(dp(4), dp(8), dp(4), 0) })
+            "Comandos de voz: tocá el micrófono y decí \"conectar\", \"iniciar video\", \"despegar\", \"aterrizar\", \"seguimiento\" o \"pantalla completa\".",
+            11.5f, Color.parseColor("#B5AEAC")
+        ).apply { setPadding(dp(4), dp(6), dp(4), 0) })
 
         val scroll = ScrollView(this).apply {
-            isFillViewport = false
+            isFillViewport = true
             addView(panel, ViewGroup.LayoutParams(MATCH, WRAP))
-            layoutParams = LinearLayout.LayoutParams(0, MATCH, 2f).apply { leftMargin = dp(20) }
         }
         rightPanel = scroll
-        root.addView(scroll)
+        outerRoot.addView(scroll, FrameLayout.LayoutParams(dp(300), MATCH).apply {
+            gravity = Gravity.END
+        })
 
-        outerRoot.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
         // Pantalla de bloqueo biométrico por encima de toda la interfaz
         outerRoot.addView(biometricGate.buildOverlayView())
 
@@ -369,7 +451,30 @@ class MainActivity : FragmentActivity() {
         fullscreen = !fullscreen
         rightPanel.visibility = if (fullscreen) View.GONE else View.VISIBLE
         btnMicFull.visibility = if (fullscreen) View.VISIBLE else View.GONE
-        btnFull.text = if (fullscreen) "✕  Salir de pantalla completa" else "⛶  Pantalla completa"
+        btnLandQuick.visibility = if (fullscreen && connected) View.VISIBLE else View.GONE
+        btnFull.text = if (fullscreen) "☰  Controles" else "⛶  Pantalla completa"
+        applyImmersiveFullscreen()
+    }
+
+    private fun confirmAutoFollow(accept: Boolean) {
+        followPromptVisible = false
+        confirmFollowBanner.visibility = View.GONE
+        if (accept) {
+            if (!analyzing) return
+            following = true
+            followPromptDismissed = false
+            follow.reset()
+            updateFollowButton()
+            setStatus("Seguimiento automático activo")
+        } else {
+            followPromptDismissed = true
+            setStatus("Seguimiento rechazado (podés activarlo manualmente)")
+        }
+    }
+
+    private fun hideConfirmBanner() {
+        followPromptVisible = false
+        confirmFollowBanner.visibility = View.GONE
     }
 
     private fun setStatus(s: String) = ui.post { tvEstado.text = "Estado: $s" }
@@ -389,8 +494,8 @@ class MainActivity : FragmentActivity() {
     private fun updateMicButtons(listening: Boolean) {
         val color = if (listening) Color.parseColor("#D32F2F") else Color.parseColor("#0277BD")
         val stroke = if (listening) Color.WHITE else 0
-        btnMic.background = rounded(color, 23, stroke)
-        btnMicFull.background = rounded(color, 22, stroke)
+        btnMic.background = rounded(color, 22, stroke)
+        btnMicFull.background = rounded(color, 21, stroke)
     }
 
     private fun executeVoiceAction(action: VoiceAction, spoken: String) {
@@ -402,8 +507,11 @@ class MainActivity : FragmentActivity() {
             VoiceAction.VIDEO_TOGGLE -> if (analyzing) stopVideo() else if (btnVideo.isEnabled) onStartVideo()
             VoiceAction.TAKEOFF -> onTakeoff()
             VoiceAction.LAND -> onLand()
-            VoiceAction.FOLLOW_ON -> if (!following) toggleFollow()
-            VoiceAction.FOLLOW_OFF -> if (following) toggleFollow()
+            VoiceAction.FOLLOW_ON -> if (!following) confirmAutoFollow(true)
+            VoiceAction.FOLLOW_OFF -> {
+                hideConfirmBanner()
+                if (following) toggleFollow()
+            }
             VoiceAction.FOLLOW_TOGGLE -> toggleFollow()
             VoiceAction.FULLSCREEN_EXIT -> if (fullscreen) toggleFullscreen()
             VoiceAction.FULLSCREEN_TOGGLE -> toggleFullscreen()
@@ -625,6 +733,7 @@ class MainActivity : FragmentActivity() {
                     if (ok) {
                         client = c
                         connected = true
+                        if (fullscreen) btnLandQuick.visibility = View.VISIBLE
                         setStatus("Conectado al Tello")
                         c.startConnectionMonitor {
                             ui.post { handleConnectionLost("El dron dejó de responder") }
@@ -632,6 +741,7 @@ class MainActivity : FragmentActivity() {
                     } else {
                         c.close()
                         connected = false
+                        btnLandQuick.visibility = View.GONE
                         setStatus("No se pudo conectar" + if (net == null) " (sin Wi-Fi del Tello)" else "")
                     }
                 }
@@ -643,6 +753,7 @@ class MainActivity : FragmentActivity() {
     private fun handleConnectionLost(reason: String) {
         if (!connected) return
         connected = false
+        btnLandQuick.visibility = View.GONE
 
         val lastBat = client?.lastBattery
         val lastH = client?.lastHeightCm
@@ -650,6 +761,7 @@ class MainActivity : FragmentActivity() {
         following = false
         follow.reset()
         updateFollowButton()
+        hideConfirmBanner()
 
         if (analyzing) {
             analyzing = false
@@ -665,7 +777,6 @@ class MainActivity : FragmentActivity() {
         client?.close()
         client = null
 
-        // Liberamos el enlace a la red Wi-Fi caída para que el teléfono recupere datos/red
         try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
 
         setStatus("Desconectado ($reason) — enviando GPS")
@@ -692,7 +803,6 @@ class MainActivity : FragmentActivity() {
         if (st == null) { setStatus("Superficie de video no lista"); return }
         btnVideo.isEnabled = false
         setStatus("Activando cámara…")
-        // 1) Receptor UDP y decoder listos ANTES de pedir el video (así no se pierde el primer keyframe)
         try {
             startVideo(c, st)
         } catch (e: Exception) {
@@ -700,7 +810,6 @@ class MainActivity : FragmentActivity() {
             setStatus("Error de video: ${e.message}")
             return
         }
-        // 2) Recién ahora se enciende el stream
         Thread {
             var ok = c.sendWait("streamon", 5000)
             if (!ok) ok = c.sendWait("streamon", 5000)
@@ -722,6 +831,9 @@ class MainActivity : FragmentActivity() {
         analyzing = true
         firstFrame = false
         retried = false
+        followPromptDismissed = false
+        consecutivePersonFrames = 0
+        hideConfirmBanner()
         videoStartMs = System.currentTimeMillis()
         btnVideo.text = "DETENER ANÁLISIS DE VIDEO"
         tvPersona.text = "Persona: buscando…"
@@ -732,6 +844,12 @@ class MainActivity : FragmentActivity() {
     private fun stopVideo() {
         analyzing = false
         firstFrame = false
+        following = false
+        follow.reset()
+        updateFollowButton()
+        hideConfirmBanner()
+        followPromptDismissed = false
+        consecutivePersonFrames = 0
         client?.let {
             it.stopVideo()
             it.sendAsync("streamoff")
@@ -758,7 +876,6 @@ class MainActivity : FragmentActivity() {
                 } else {
                     tvEstado.text = "Estado: esperando video… paquetes: $pk"
                 }
-                // Si llegan paquetes pero no se muestra nada, se reinicia el decoder una vez
                 if (pk > 50 && el > 5000 && !retried) {
                     retried = true
                     val st = tv.surfaceTexture
@@ -775,27 +892,49 @@ class MainActivity : FragmentActivity() {
                 }
             }
             if (tv.isAvailable && firstFrame && !detecting) {
-                val bmp = tv.getBitmap(BMP_W, BMP_H)
-                if (bmp != null) {
+                val bmp = analysisBitmap ?: Bitmap.createBitmap(BMP_W, BMP_H, Bitmap.Config.ARGB_8888).also {
+                    analysisBitmap = it
+                }
+                val captured = try { tv.getBitmap(bmp) } catch (_: Exception) { null }
+                if (captured != null) {
                     detecting = true
-                    tracker.analyze(bmp) { rect ->
+                    tracker.analyze(captured) { rect ->
                         detecting = false
-                        bmp.recycle()
                         if (analyzing) onPerson(rect)
                     }
                 }
             }
-            ui.postDelayed(this, 120)
+            // 180 ms (~5.5 Hz): seguimiento ágil sin frenar los 30 fps del video
+            ui.postDelayed(this, 180)
         }
     }
 
     private fun onPerson(rect: android.graphics.Rect?) {
         overlay.setBox(rect, BMP_W, BMP_H)
         tvPersona.text = if (rect != null) "Persona: detectada" else "Persona: no detectada"
+
+        val now = System.currentTimeMillis()
+        if (rect != null) {
+            lastPersonSeenMs = now
+            consecutivePersonFrames++
+            // Al detectar una persona de forma estable (2 cuadros), pide confirmación para seguirla
+            if (!following && !followPromptVisible && !followPromptDismissed && consecutivePersonFrames >= 2) {
+                followPromptVisible = true
+                confirmFollowBanner.visibility = View.VISIBLE
+            }
+        } else {
+            consecutivePersonFrames = 0
+            // Si la persona desapareció por más de 3 s, oculta el aviso y permite preguntar nuevamente luego
+            if (now - lastPersonSeenMs > 3000L) {
+                followPromptDismissed = false
+                if (followPromptVisible) hideConfirmBanner()
+            }
+        }
+
         val c = client ?: return
         if (following) {
-            val (up, yaw) = follow.compute(rect, BMP_W, BMP_H)
-            c.setRc(0, 0, up, yaw)
+            val cmd = follow.compute(rect, BMP_W, BMP_H)
+            c.setRc(cmd.lr, cmd.fb, cmd.ud, cmd.yaw)
         }
     }
 
@@ -822,6 +961,7 @@ class MainActivity : FragmentActivity() {
         if (!connected || c == null) { setStatus("Primero conectá al Tello"); return }
         following = false
         updateFollowButton()
+        hideConfirmBanner()
         follow.reset()
         setStatus("Aterrizando…")
         Thread {
@@ -837,7 +977,12 @@ class MainActivity : FragmentActivity() {
         }
         following = !following
         follow.reset()
-        if (!following) client?.setRc(0, 0, 0, 0)
+        if (following) {
+            hideConfirmBanner()
+            followPromptDismissed = false
+        } else {
+            client?.setRc(0, 0, 0, 0)
+        }
         updateFollowButton()
     }
 
@@ -845,7 +990,7 @@ class MainActivity : FragmentActivity() {
         btnFollow.text = "SEGUIMIENTO AUTOMÁTICO: " + if (following) "ON" else "OFF"
         btnFollow.background = rounded(
             if (following) Color.parseColor("#3F8B4C") else Color.parseColor("#201C1B"),
-            28, Color.parseColor("#8A7B33")
+            26, Color.parseColor("#8A7B33")
         )
     }
 
@@ -860,6 +1005,8 @@ class MainActivity : FragmentActivity() {
         voiceManager.destroy()
         gpsManager.stopTracking()
         tracker.close()
+        try { analysisBitmap?.recycle() } catch (_: Exception) {}
+        analysisBitmap = null
         client?.setRc(0, 0, 0, 0)
         decoder?.stop()
         client?.close()

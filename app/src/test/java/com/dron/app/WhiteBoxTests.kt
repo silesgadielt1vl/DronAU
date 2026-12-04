@@ -92,71 +92,79 @@ class WhiteBoxTests {
     }
 
     @Test
-    fun follow_personaCentradaDentroDeZonaMuertaDevuelveCero() {
+    fun follow_personaCentradaADistanciaIdealDevuelveCeroEnLos4Ejes() {
         val ctrl = AutoFollowController()
-        // Cuadro 320x240, centro exacto (160, 120)
-        val (up, yaw) = ctrl.compute(rect(140, 90, 180, 150), 320, 240)
-        assertEquals(0, up)
-        assertEquals(0, yaw)
+        // Cuadro 240x180, centro (120, 90), alto 94 px (~52% = targetHeightRatio)
+        val cmd = ctrl.compute(rect(95, 43, 145, 137), 240, 180)
+        assertEquals(0, cmd.lr)
+        assertEquals(0, cmd.fb)
+        assertEquals(0, cmd.ud)
+        assertEquals(0, cmd.yaw)
     }
 
     @Test
-    fun follow_desplazamientoDerechaYArribaGeneraYawPositivoYUpPositivo() {
+    fun follow_personaLejosAvanzaYPersonaCercaRetrocede() {
         val ctrl = AutoFollowController()
-        // Persona muy a la derecha (cx=300 -> errX=+0.875 -> targetYaw=45 clamped)
-        // y muy arriba (cy=20 -> errY=-0.833 -> targetUp=+25 clamped)
-        // Con suavizado del 50% en primer cuadro: up ~ 12, yaw ~ 22
-        val (up1, yaw1) = ctrl.compute(rect(280, 0, 320, 40), 320, 240)
-        assertTrue("up1 debe ser positivo al estar arriba (fue $up1)", up1 > 0)
-        assertTrue("yaw1 debe ser positivo al estar a la derecha (fue $yaw1)", yaw1 > 0)
-
-        // Tras varios ciclos converge al límite máximo (maxUp=25, maxYaw=45) sin pasarse
-        var up = up1
-        var yaw = yaw1
+        // Persona centrada pero lejos (alto 36 px = 20% < 52%) -> debe avanzar (fb > 0)
+        var cmd = FollowCommand(0, 0, 0, 0)
         repeat(20) {
-            val out = ctrl.compute(rect(280, 0, 320, 40), 320, 240)
-            up = out.first
-            yaw = out.second
+            cmd = ctrl.compute(rect(105, 72, 135, 108), 240, 180)
         }
-        assertTrue("up debe saturarse en <= 25 (fue $up)", up in 24..25)
-        assertTrue("yaw debe saturarse en <= 45 (fue $yaw)", yaw in 44..45)
+        assertTrue("Debe avanzar (fb > 0) cuando la persona se aleja (fue ${cmd.fb})", cmd.fb in 15..32)
+
+        // Persona muy cerca (alto 150 px = 83% > 52%) -> debe retroceder (fb < 0)
+        ctrl.reset()
+        repeat(20) {
+            cmd = ctrl.compute(rect(80, 15, 160, 165), 240, 180)
+        }
+        assertTrue("Debe retroceder (fb < 0) cuando la persona se acerca mucho (fue ${cmd.fb})", cmd.fb in -32..-15)
+    }
+
+    @Test
+    fun follow_desplazamientoDerechaYArribaGeneraYawLrYUpPositivos() {
+        val ctrl = AutoFollowController()
+        var cmd = FollowCommand(0, 0, 0, 0)
+        repeat(20) {
+            // Muy a la derecha y arriba (también verifica guarda de seguridad: no avanza si errX > 0.45)
+            cmd = ctrl.compute(rect(210, 0, 240, 40), 240, 180)
+        }
+        assertTrue("up debe saturarse en <= 25 (fue ${cmd.ud})", cmd.ud in 24..25)
+        assertTrue("yaw debe saturarse en <= 45 (fue ${cmd.yaw})", cmd.yaw in 44..45)
+        assertTrue("lr debe acompañar a la derecha (fue ${cmd.lr})", cmd.lr in 20..22)
+        assertEquals("No debe avanzar si el objetivo está muy de costado", 0, cmd.fb)
     }
 
     @Test
     fun follow_desplazamientoIzquierdaYAbajoGeneraSignosNegativos() {
         val ctrl = AutoFollowController()
-        var up = 0
-        var yaw = 0
+        var cmd = FollowCommand(0, 0, 0, 0)
         repeat(20) {
-            val out = ctrl.compute(rect(0, 200, 40, 240), 320, 240)
-            up = out.first
-            yaw = out.second
+            cmd = ctrl.compute(rect(0, 140, 30, 180), 240, 180)
         }
-        assertTrue("up debe ser negativo al estar abajo (fue $up)", up in -25..-24)
-        assertTrue("yaw debe ser negativo al estar a la izquierda (fue $yaw)", yaw in -45..-44)
+        assertTrue("up debe ser negativo al estar abajo (fue ${cmd.ud})", cmd.ud in -25..-24)
+        assertTrue("yaw debe ser negativo al estar a la izquierda (fue ${cmd.yaw})", cmd.yaw in -45..-44)
+        assertTrue("lr debe ser negativo al estar a la izquierda (fue ${cmd.lr})", cmd.lr in -22..-20)
     }
 
     @Test
     fun follow_perdidaDePersonaMantieneHasta800msYLuegoFrena() {
         val ctrl = AutoFollowController()
-        val (_, yawActive) = ctrl.compute(rect(280, 100, 320, 140), 320, 240, nowMs = 1000L)
-        assertTrue(yawActive > 0)
+        val active = ctrl.compute(rect(200, 60, 240, 120), 240, 180, nowMs = 1000L)
+        assertTrue(active.yaw > 0)
 
         // A los 500 ms (<= 800 ms) conserva la última velocidad
-        val (_, yawHold) = ctrl.compute(null, 320, 240, nowMs = 1500L)
-        assertEquals(yawActive, yawHold)
+        val hold = ctrl.compute(null, 240, 180, nowMs = 1500L)
+        assertEquals(active.yaw, hold.yaw)
 
-        // A los 801 ms (> 800 ms) frena automáticamente a (0, 0)
-        val (upTimeout, yawTimeout) = ctrl.compute(null, 320, 240, nowMs = 1801L)
-        assertEquals(0, upTimeout)
-        assertEquals(0, yawTimeout)
+        // A los 801 ms (> 800 ms) frena automáticamente a (0, 0, 0, 0)
+        val timeout = ctrl.compute(null, 240, 180, nowMs = 1801L)
+        assertEquals(FollowCommand(0, 0, 0, 0), timeout)
 
         // Reset también debe frenar inmediatamente
-        ctrl.compute(rect(280, 100, 320, 140), 320, 240, nowMs = 2000L)
+        ctrl.compute(rect(200, 60, 240, 120), 240, 180, nowMs = 2000L)
         ctrl.reset()
-        val (upZero, yawZero) = ctrl.compute(null, 320, 240, nowMs = 2100L)
-        assertEquals(0, upZero)
-        assertEquals(0, yawZero)
+        val zero = ctrl.compute(null, 240, 180, nowMs = 2100L)
+        assertEquals(FollowCommand(0, 0, 0, 0), zero)
     }
 
     // =========================================================================

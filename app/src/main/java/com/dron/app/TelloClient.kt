@@ -250,7 +250,7 @@ class TelloClient(private val network: Network?) {
         videoRunning = true
         Thread({
             val buf = ByteArray(2048)
-            val frame = ByteArrayOutputStream()
+            val frame = ByteArrayOutputStream(32 * 1024)
             var pending = ByteArray(0)
             while (videoRunning) {
                 try {
