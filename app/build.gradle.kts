@@ -13,11 +13,28 @@ android {
         targetSdk = 28
         versionCode = 5
         versionName = "5.0"
+
+        // Solo arquitecturas de celulares Android reales (elimina x86 y x86_64 de emuladores)
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Comprime las librerías .so de ML Kit dentro del APK para reducir drásticamente su tamaño
+            useLegacyPackaging = true
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
     compileOptions {
