@@ -36,18 +36,30 @@ class VoiceCommandManager(
 ) {
 
     private var recognizer: SpeechRecognizer? = null
+    private var retryStage = 0
     var isListening: Boolean = false
         private set
 
-    fun buildRecognizerIntent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    fun buildRecognizerIntent(stage: Int = 0): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-AR")
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "es-AR")
-        putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
-        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-        putExtra(RecognizerIntent.EXTRA_PROMPT, "Decí un comando (ej: despegar, aterrizar, conectar…)")
+        putExtra(RecognizerIntent.EXTRA_PROMPT, "Decí un comando (ej: al infinito y más allá, aterrizar…)")
+        when (stage) {
+            0 -> {
+                val lang = Locale.getDefault().toLanguageTag()
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+            1 -> {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+            else -> {
+                // Etapa 2: usa el idioma/motor por defecto de Android sin forzar offline
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+            }
+        }
     }
 
     fun toggleListening() {
@@ -67,10 +79,11 @@ class VoiceCommandManager(
         }
 
         ensureRecognizer()
+        retryStage = 0
         setListening(true)
         onFeedback("Escuchando comando de voz…")
         try {
-            recognizer?.startListening(buildRecognizerIntent())
+            recognizer?.startListening(buildRecognizerIntent(retryStage))
         } catch (e: Exception) {
             setListening(false)
             onFeedback("No se pudo iniciar el micrófono: ${e.message}")
@@ -109,6 +122,15 @@ class VoiceCommandManager(
                 }
 
                 override fun onError(error: Int) {
+                    // Código 12 (LANGUAGE_NOT_SUPPORTED) o 13 (LANGUAGE_UNAVAILABLE):
+                    // reintentamos automáticamente con es-ES y luego con el motor estándar
+                    if ((error == 12 || error == 13) && retryStage < 2) {
+                        retryStage++
+                        try {
+                            recognizer?.startListening(buildRecognizerIntent(retryStage))
+                            return
+                        } catch (_: Exception) {}
+                    }
                     setListening(false)
                     val msg = when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH -> "No se reconoció ningún comando. Probá de nuevo."
@@ -117,8 +139,9 @@ class VoiceCommandManager(
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Falta permiso de micrófono."
                         SpeechRecognizer.ERROR_NETWORK,
                         SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                            "Sin conexión para voz. Descargá el paquete de voz Español sin conexión en Google."
+                            "Sin conexión para voz. Descargá Español sin conexión en Google."
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Reconocimiento ocupado, intentá en un segundo."
+                        12, 13 -> "Idioma de voz no disponible sin conexión. Descargá Español en Ajustes de Google."
                         else -> "No se pudo reconocer la voz (código $error)."
                     }
                     onFeedback(msg)
