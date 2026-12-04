@@ -191,10 +191,22 @@ class TelloClient(private val network: Network?) {
     }
 
     fun handshake(): Boolean {
-        repeat(3) {
-            if (sendWait("command", 2500)) return true
+        repeat(4) { attempt ->
+            if (sendWait("command", 1800)) return true
+            // Si el Tello ya seguía en modo SDK tras una desconexión rápida, battery? responde al instante
+            if (attempt >= 1) {
+                val bat = sendQuery("battery?", 1500)?.trim()?.toIntOrNull()
+                if (bat != null) {
+                    lastBattery = bat
+                    return true
+                }
+            }
         }
         return false
+    }
+
+    fun sendStreamOffSync() {
+        sendRaw("streamoff")
     }
 
     fun takeoff(): Boolean {

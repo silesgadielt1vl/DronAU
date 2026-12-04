@@ -216,28 +216,22 @@ class WhiteBoxTests {
     @Test
     fun gps_disconnectReport_conCoordenadasFormateaPuntoDecimalYMapa() {
         val rep = DisconnectReport(
-            reason = "Se perdió la conexión Wi-Fi con el dron",
+            reason = "Desconexión del dron",
             latitude = -34.524102,
             longitude = -58.547218,
             accuracyMeters = 5.4f,
             timestampText = "04/12/2026 16:00:00",
             battery = 62,
-            heightCm = 110,
-            smsSentTo = "+5491112345678",
-            smsError = null
+            heightCm = 110
         )
         assertEquals("-34.524102, -58.547218", rep.coordsText())
         assertEquals("https://maps.google.com/?q=-34.524102,-58.547218", rep.mapsUrl())
         val msg = rep.shareMessage()
-        assertTrue(msg.contains("Coordenadas GPS: -34.524102, -58.547218"))
+        assertTrue(msg.contains("Última ubicación del dron"))
+        assertTrue(msg.contains("Latitud: -34.524102"))
+        assertTrue(msg.contains("Longitud: -58.547218"))
         assertTrue(msg.contains("Precisión: ±5 m"))
         assertTrue(msg.contains("Batería: 62% | Altura: 110 cm"))
-
-        // SMS debe entrar en 1 solo segmento GSM-7 ASCII (<= 160 caracteres, sin tildes)
-        val sms = rep.smsMessage()
-        assertTrue("SMS debe ser <= 160 chars (fue ${sms.length})", sms.length <= 160)
-        assertTrue("SMS debe ser ASCII puro", sms.all { it.code in 32..126 })
-        assertTrue(sms.contains("https://maps.google.com/?q=-34.524102,-58.547218"))
     }
 
     @Test
@@ -249,12 +243,10 @@ class WhiteBoxTests {
             accuracyMeters = null,
             timestampText = "04/12/2026 16:01:00",
             battery = null,
-            heightCm = null,
-            smsSentTo = null,
-            smsError = null
+            heightCm = null
         )
         assertEquals("Sin señal GPS", rep.coordsText())
         assertNull(rep.mapsUrl())
-        assertTrue(rep.shareMessage().contains("no disponibles"))
+        assertTrue(rep.shareMessage().contains("no disponible"))
     }
 }

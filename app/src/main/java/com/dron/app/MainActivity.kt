@@ -35,7 +35,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -46,7 +45,6 @@ class MainActivity : FragmentActivity() {
     companion object {
         private const val REQ_AUDIO = 101
         private const val REQ_GPS_NOTIF = 102
-        private const val REQ_SMS = 103
         private const val REQ_SPEECH_FALLBACK = 201
     }
 
@@ -98,7 +96,6 @@ class MainActivity : FragmentActivity() {
     private var firstFrame = false
     private var surfaceTex: SurfaceTexture? = null
     private var pendingVoiceStart = false
-    private var pendingSmsPhone: String? = null
     private var lowBatWarned20 = false
     private var lowBatWarned10 = false
 
@@ -133,13 +130,7 @@ class MainActivity : FragmentActivity() {
         gpsManager = GpsLocationManager(
             context = this,
             onLocationUpdated = { loc -> updateGpsLabel(loc) },
-            onDisconnectReport = { report -> ui.post { showDisconnectAlertDialog(report) } },
-            onSmsStatus = { msg ->
-                ui.post {
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                    setStatus(msg)
-                }
-            }
+            onDisconnectReport = { report -> ui.post { showDisconnectAlertDialog(report) } }
         )
 
         voiceManager = VoiceCommandManager(
@@ -419,7 +410,7 @@ class MainActivity : FragmentActivity() {
             layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) }
         }
         val btnGpsConfig = Button(this).apply {
-            text = "Ubicación GPS / Número SMS"
+            text = "Última ubicación GPS del dron"
             setTextColor(Color.WHITE)
             isAllCaps = false
             textSize = 11f
@@ -427,7 +418,7 @@ class MainActivity : FragmentActivity() {
             background = rounded(Color.parseColor("#453E3C"), 14)
             setPadding(dp(10), dp(4), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(MATCH, dp(32))
-            setOnClickListener { showGpsConfigDialog() }
+            setOnClickListener { showLastLocationDialog() }
         }
         gpsActionRow.addView(btnGpsConfig)
         statusCard.addView(gpsActionRow)
@@ -626,6 +617,7 @@ class MainActivity : FragmentActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+        if (biometricGate.handleActivityResult(requestCode, resultCode)) return
         if (requestCode == REQ_SPEECH_FALLBACK && resultCode == RESULT_OK) {
             val matches = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
             voiceManager.handleResults(matches)
@@ -673,28 +665,16 @@ class MainActivity : FragmentActivity() {
                     tvGps.text = "GPS: permiso de ubicación denegado"
                 }
             }
-            REQ_SMS -> {
-                val phone = pendingSmsPhone
-                pendingSmsPhone = null
-                if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED && phone != null) {
-                    gpsManager.setEmergencyPhone(phone)
-                    updateGpsLabel(gpsManager.lastLocation)
-                } else {
-                    setStatus("SMS automático desactivado (permiso denegado)")
-                    updateGpsLabel(gpsManager.lastLocation)
-                }
-            }
         }
     }
 
     private fun updateGpsLabel(loc: Location?) = ui.post {
-        val phoneTag = if (gpsManager.getEmergencyPhone().isNotEmpty()) " • SMS ON" else ""
         if (loc != null) {
             val acc = if (loc.hasAccuracy()) " (±${loc.accuracy.toInt()}m)" else ""
             tvGps.text = String.format(
                 Locale.US,
-                "GPS: %.5f, %.5f%s%s",
-                loc.latitude, loc.longitude, acc, phoneTag
+                "GPS: %.5f, %.5f%s",
+                loc.latitude, loc.longitude, acc
             )
             tvGps.setTextColor(Color.parseColor("#A5D6A7"))
         } else if (!gpsManager.hasLocationPermission()) {
@@ -704,66 +684,41 @@ class MainActivity : FragmentActivity() {
             tvGps.text = "GPS: desactivado en el celular"
             tvGps.setTextColor(Color.parseColor("#FFB74D"))
         } else {
-            tvGps.text = "GPS: buscando satélites…$phoneTag"
+            tvGps.text = "GPS: buscando satélites…"
             tvGps.setTextColor(Color.parseColor("#C9C4C2"))
         }
     }
 
-    private fun showGpsConfigDialog() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(8))
-        }
+    private fun showLastLocationDialog() {
         val currentLoc = gpsManager.lastLocation
-        val liveStr = when {
-            currentLoc != null -> String.format(Locale.US, "GPS actual: %.6f, %.6f", currentLoc.latitude, currentLoc.longitude)
-            !gpsManager.isGpsEnabled() -> "GPS actual: activá la Ubicación del celular"
-            else -> "GPS actual: buscando señal…"
-        }
-        box.addView(TextView(this).apply {
-            text = "$liveStr\n\nPoné tu número para recibir por SMS la ubicación del dron cuando se desconecte:"
-            textSize = 14f
-        })
-        val input = EditText(this).apply {
-            hint = "Ej: 1130759050 (sin 0, sin 15, sin +54)"
-            inputType = InputType.TYPE_CLASS_PHONE
-            setText(gpsManager.getEmergencyPhone())
-        }
-        box.addView(input)
-        box.addView(TextView(this).apply {
-            text = "(Opcional: si lo dejás vacío, igual te avisa en pantalla)"
-            textSize = 11f
-        })
-
         val lastLost = gpsManager.getSavedLastLostReport()
-        if (lastLost != null) {
-            box.addView(TextView(this).apply {
-                text = "\nÚltima ubicación guardada:\n${lastLost.coordsText()} (${lastLost.timestampText})"
-                textSize = 12f
-            })
+
+        val msg = buildString {
+            if (currentLoc != null) {
+                append(String.format(Locale.US, "GPS actual del celular:\n%.6f, %.6f\n\n", currentLoc.latitude, currentLoc.longitude))
+            } else if (!gpsManager.isGpsEnabled()) {
+                append("GPS actual: activá la Ubicación del celular.\n\n")
+            } else {
+                append("GPS actual: buscando señal satelital…\n\n")
+            }
+            if (lastLost != null) {
+                append(lastLost.shareMessage())
+            } else {
+                append("Todavía no hay ninguna desconexión registrada. Cuando finalices o se corte la conexión con el dron, acá quedará guardada su última ubicación.")
+            }
         }
 
         val builder = AlertDialog.Builder(this)
-            .setTitle("Ubicación del dron (GPS)")
-            .setView(box)
-            .setPositiveButton("Guardar") { _, _ ->
-                val phone = input.text.toString().trim()
-                if (phone.isEmpty()) {
-                    gpsManager.setEmergencyPhone("")
-                    updateGpsLabel(gpsManager.lastLocation)
-                } else if (gpsManager.hasSmsPermission()) {
-                    gpsManager.setEmergencyPhone(phone)
-                    updateGpsLabel(gpsManager.lastLocation)
-                } else {
-                    pendingSmsPhone = phone
-                    ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.SEND_SMS), REQ_SMS)
-                }
-            }
+            .setTitle("Última ubicación del dron")
+            .setMessage(msg)
             .setNegativeButton("Cerrar", null)
 
         if (lastLost != null) {
-            builder.setNeutralButton("Ver última en Mapa") { _, _ ->
+            builder.setPositiveButton("Abrir en Mapa") { _, _ ->
                 gpsManager.openInMaps(lastLost)
+            }
+            builder.setNeutralButton("Compartir") { _, _ ->
+                gpsManager.shareCoordinates(lastLost)
             }
         }
         builder.show()
@@ -771,38 +726,17 @@ class MainActivity : FragmentActivity() {
 
     private fun showDisconnectAlertDialog(report: DisconnectReport) {
         if (isFinishing || isDestroyed) return
-        val phone = gpsManager.getEmergencyPhone()
-        val extraSms = when {
-            report.smsSentTo != null -> "\n\nIntentando enviar SMS a: ${report.smsSentTo}"
-            report.smsError != null -> "\n\nAviso SMS: ${report.smsError}"
-            else -> ""
-        }
         val builder = AlertDialog.Builder(this)
-            .setTitle("Conexión cortada con el dron")
-            .setMessage(report.shareMessage() + extraSms)
+            .setTitle("Última ubicación del dron")
+            .setMessage(report.shareMessage())
             .setNegativeButton("Cerrar", null)
+            .setNeutralButton("Compartir") { _, _ ->
+                gpsManager.shareCoordinates(report)
+            }
 
         if (report.latitude != null && report.longitude != null) {
             builder.setPositiveButton("Abrir en Mapa") { _, _ ->
                 gpsManager.openInMaps(report)
-            }
-            if (phone.isNotEmpty()) {
-                builder.setNeutralButton("Abrir app SMS") { _, _ ->
-                    gpsManager.openSmsApp(phone, report)
-                }
-            } else {
-                builder.setNeutralButton("Enviar / Compartir") { _, _ ->
-                    gpsManager.shareCoordinates(report)
-                }
-            }
-        } else {
-            if (phone.isNotEmpty()) {
-                builder.setPositiveButton("Abrir app SMS") { _, _ ->
-                    gpsManager.openSmsApp(phone, report)
-                }
-            }
-            builder.setNeutralButton("Enviar / Compartir") { _, _ ->
-                gpsManager.shareCoordinates(report)
             }
         }
         builder.show()
@@ -810,19 +744,46 @@ class MainActivity : FragmentActivity() {
 
     // ---------------------------------------------------------------- Red
 
-    /** Vincula el proceso a la red Wi-Fi del Tello (aunque no tenga internet). */
+    @Suppress("DEPRECATION")
+    private fun findActiveWifiNetwork(): Network? {
+        try {
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return n
+            }
+        } catch (_: Exception) {}
+        return null
+    }
+
+    /** Vincula el proceso a la red Wi-Fi del Tello (aunque no tenga internet), con respaldo para reconexiones. */
     private fun bindToWifi(done: (Network?) -> Unit) {
         netCb?.let { try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {} }
+        netCb = null
+
         var finished = false
+        fun finishOnce(net: Network?) {
+            if (!finished) {
+                finished = true
+                val resolved = net ?: findActiveWifiNetwork()
+                if (resolved != null) {
+                    try { cm.bindProcessToNetwork(resolved) } catch (_: Exception) {}
+                }
+                ui.post { done(resolved) }
+            }
+        }
+
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                cm.bindProcessToNetwork(network)
-                if (!finished) { finished = true; ui.post { done(network) } }
+                if (netCb !== this) return
+                try { cm.bindProcessToNetwork(network) } catch (_: Exception) {}
+                finishOnce(network)
             }
             override fun onUnavailable() {
-                if (!finished) { finished = true; ui.post { done(null) } }
+                if (netCb !== this) return
+                finishOnce(null)
             }
             override fun onLost(network: Network) {
+                if (netCb !== this) return
                 if (connected) {
                     ui.post { handleConnectionLost("Se perdió la conexión Wi-Fi con el dron") }
                 }
@@ -834,69 +795,92 @@ class MainActivity : FragmentActivity() {
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         try {
-            cm.requestNetwork(req, cb, 6000)
-        } catch (e: Exception) {
-            if (!finished) { finished = true; done(null) }
+            cm.requestNetwork(req, cb, 4000)
+        } catch (_: Exception) {
+            finishOnce(null)
         }
     }
 
     private fun onConnect() {
         btnConn.isEnabled = false
+        takingOff = false
         setStatus("Conectando…")
         bindToWifi { net ->
             Thread {
-                connected = false
-                client?.close()
-                val c = TelloClient(net)
-                val ok = try { c.open(); c.handshake() } catch (e: Exception) { false }
-                ui.post {
-                    btnConn.isEnabled = true
-                    if (ok) {
-                        client = c
-                        connected = true
-                        lowBatWarned20 = false
-                        lowBatWarned10 = false
-                        updateConnectButton()
-                        if (fullscreen) btnLandQuick.visibility = View.VISIBLE
-                        setStatus("Conectado al Tello")
-                        c.startConnectionMonitor {
-                            ui.post { handleConnectionLost("El dron dejó de responder") }
-                        }
-                        // Consulta inicial de batería para mostrarla de inmediato en pantalla
-                        Thread {
-                            c.sendQuery("battery?", 2000)?.trim()?.toIntOrNull()?.let { b ->
-                                ui.post {
-                                    if (connected) {
-                                        updateBatteryUi(b)
-                                        checkLowBatteryAlert(b)
+                var ok = false
+                var c: TelloClient? = null
+                try {
+                    connected = false
+                    client?.close()
+                    client = null
+                    try { Thread.sleep(150) } catch (_: InterruptedException) {}
+                    val fresh = TelloClient(net)
+                    c = fresh
+                    fresh.open()
+                    ok = fresh.handshake()
+                } catch (_: Exception) {
+                    ok = false
+                } finally {
+                    val finalClient = c
+                    val finalOk = ok
+                    ui.post {
+                        btnConn.isEnabled = true
+                        if (finalOk && finalClient != null) {
+                            client = finalClient
+                            connected = true
+                            lowBatWarned20 = false
+                            lowBatWarned10 = false
+                            updateConnectButton()
+                            if (fullscreen) btnLandQuick.visibility = View.VISIBLE
+                            setStatus("Conectado al Tello")
+                            finalClient.startConnectionMonitor {
+                                ui.post { handleConnectionLost("El dron dejó de responder") }
+                            }
+                            finalClient.lastBattery?.let { b ->
+                                updateBatteryUi(b)
+                                checkLowBatteryAlert(b)
+                            }
+                            Thread {
+                                finalClient.sendQuery("battery?", 2000)?.trim()?.toIntOrNull()?.let { b ->
+                                    ui.post {
+                                        if (connected && client === finalClient) {
+                                            updateBatteryUi(b)
+                                            checkLowBatteryAlert(b)
+                                        }
                                     }
                                 }
-                            }
-                        }.start()
-                        ui.removeCallbacks(batteryRunnable)
-                        ui.post(batteryRunnable)
-                    } else {
-                        c.close()
-                        connected = false
-                        updateConnectButton()
-                        updateBatteryUi(null)
-                        btnLandQuick.visibility = View.GONE
-                        setStatus("No se pudo conectar" + if (net == null) " (sin Wi-Fi del Tello)" else "")
+                            }.start()
+                            ui.removeCallbacks(batteryRunnable)
+                            ui.post(batteryRunnable)
+                        } else {
+                            finalClient?.close()
+                            connected = false
+                            updateConnectButton()
+                            updateBatteryUi(null)
+                            btnLandQuick.visibility = View.GONE
+                            setStatus("No se pudo conectar" + if (net == null) " (sin Wi-Fi del Tello)" else "")
+                        }
                     }
                 }
             }.start()
         }
     }
 
-    /** Desconexión manual desde el botón verde "DESCONECTAR" o por voz ("desconectar"): también envía ubicación GPS. */
+    /** Desconexión manual desde el botón verde "DESCONECTAR" o por voz ("desconectar"): muestra última ubicación GPS y permite reconectar limpio. */
     private fun onDisconnectManual() {
         if (!connected) return
-        val lastBat = client?.lastBattery
-        val lastH = client?.lastHeightCm
+        val oldClient = client
+        val lastBat = oldClient?.lastBattery
+        val lastH = oldClient?.lastHeightCm
 
         connected = false
+        takingOff = false
+        detecting = false
         ui.removeCallbacks(batteryRunnable)
+        ui.removeCallbacks(analysisRunnable)
         btnLandQuick.visibility = View.GONE
+        btnTakeoff.isEnabled = true
+        btnVideo.isEnabled = true
         updateConnectButton()
         updateBatteryUi(null)
 
@@ -905,51 +889,61 @@ class MainActivity : FragmentActivity() {
         updateFollowButton()
         hideConfirmBanner()
 
-        if (analyzing) stopVideo()
-        client?.setRc(0, 0, 0, 0)
-        client?.close()
+        if (analyzing) stopVideo(sendStreamOff = false)
         client = null
+
         netCb?.let { try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {} }
         netCb = null
-        try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
-        setStatus("Desconectado — enviando ubicación GPS")
+
+        // Enviamos streamoff y cerramos sockets en hilo aparte para no trabar la UI ni dejar hilos sueltos
+        Thread {
+            try {
+                oldClient?.setRc(0, 0, 0, 0)
+                oldClient?.sendStreamOffSync()
+            } catch (_: Exception) {}
+            try { oldClient?.close() } catch (_: Exception) {}
+            try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
+        }.start()
+
+        setStatus("Desconectado — última ubicación guardada")
         gpsManager.onDroneDisconnected("Desconexión del dron", lastBat, lastH)
     }
 
     /** Se dispara cuando se corta la conexión con el dron (por Wi-Fi o pérdida de respuesta). */
     private fun handleConnectionLost(reason: String) {
         if (!connected) return
+        val oldClient = client
+        val lastBat = oldClient?.lastBattery
+        val lastH = oldClient?.lastHeightCm
+
         connected = false
+        takingOff = false
+        detecting = false
         ui.removeCallbacks(batteryRunnable)
+        ui.removeCallbacks(analysisRunnable)
         btnLandQuick.visibility = View.GONE
+        btnTakeoff.isEnabled = true
+        btnVideo.isEnabled = true
         updateConnectButton()
         updateBatteryUi(null)
-
-        val lastBat = client?.lastBattery
-        val lastH = client?.lastHeightCm
 
         following = false
         follow.reset()
         updateFollowButton()
         hideConfirmBanner()
 
-        if (analyzing) {
-            analyzing = false
-            firstFrame = false
-            decoder?.stop()
-            decoder = null
-            placeholder.visibility = View.VISIBLE
-            overlay.setBox(null, BMP_W, BMP_H)
-            btnVideo.text = "INICIAR ANÁLISIS DE VIDEO"
-            tvPersona.text = "Persona: sin análisis"
-        }
-
-        client?.close()
+        if (analyzing) stopVideo(sendStreamOff = false)
         client = null
 
-        try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
+        netCb?.let { try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {} }
+        netCb = null
 
-        setStatus("Desconectado ($reason) — enviando GPS")
+        Thread {
+            try { oldClient?.close() } catch (_: Exception) {}
+            try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
+        }.start()
+
+        setStatus("Desconectado ($reason)")
         gpsManager.onDroneDisconnected(reason, lastBat, lastH)
     }
 
@@ -1026,7 +1020,7 @@ class MainActivity : FragmentActivity() {
         ui.post(analysisRunnable)
     }
 
-    private fun stopVideo() {
+    private fun stopVideo(sendStreamOff: Boolean = true) {
         analyzing = false
         firstFrame = false
         following = false
@@ -1037,7 +1031,7 @@ class MainActivity : FragmentActivity() {
         consecutivePersonFrames = 0
         client?.let {
             it.stopVideo()
-            it.sendAsync("streamoff")
+            if (sendStreamOff) it.sendAsync("streamoff")
             it.setRc(0, 0, 0, 0)
         }
         decoder?.stop()

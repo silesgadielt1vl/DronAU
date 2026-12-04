@@ -2,15 +2,12 @@ package com.dron.app
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
@@ -18,7 +15,6 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.telephony.SmsManager
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -31,9 +27,7 @@ data class DisconnectReport(
     val accuracyMeters: Float?,
     val timestampText: String,
     val battery: Int?,
-    val heightCm: Int?,
-    val smsSentTo: String?,
-    val smsError: String?
+    val heightCm: Int?
 ) {
     fun mapsUrl(): String? =
         if (latitude != null && longitude != null) {
@@ -46,52 +40,39 @@ data class DisconnectReport(
         } else "Sin señal GPS"
 
     fun shareMessage(): String = buildString {
-        append("ALERTA DRONAU - Conexión perdida con el dron\n")
+        append("Última ubicación del dron\n")
         append("Motivo: ").append(reason).append('\n')
-        append("Hora: ").append(timestampText).append('\n')
+        append("Hora: ").append(timestampText).append("\n\n")
         if (latitude != null && longitude != null) {
-            append("Coordenadas GPS: ").append(coordsText()).append('\n')
+            append(String.format(Locale.US, "Latitud: %.6f\n", latitude))
+            append(String.format(Locale.US, "Longitud: %.6f\n", longitude))
             accuracyMeters?.let { append("Precisión: ±${it.toInt()} m\n") }
             append("Mapa: ").append(mapsUrl())
         } else {
-            append("Coordenadas GPS: no disponibles (activá el GPS del celular).")
+            append("Ubicación GPS no disponible (activá la Ubicación del celular).")
         }
         if (battery != null || heightCm != null) {
-            append('\n')
+            append("\n\n")
             val parts = mutableListOf<String>()
             battery?.let { parts.add("Batería: $it%") }
             heightCm?.let { parts.add("Altura: ${it} cm") }
             append("Última telemetría: ").append(parts.joinToString(" | "))
         }
     }
-    /** Mensaje compacto ASCII (< 160 caracteres) para enviar en 1 solo SMS GSM-7 compatible con cualquier operador. */
-    fun smsMessage(): String = buildString {
-        append("DRONAU: Dron desconectado")
-        battery?.let { append(" (Bat ").append(it).append("%)") }
-        append(". ")
-        if (latitude != null && longitude != null) {
-            val coords = String.format(Locale.US, "%.6f,%.6f", latitude, longitude)
-            append("GPS: ").append(coords).append(" https://maps.google.com/?q=").append(coords)
-        } else {
-            append("Sin senal GPS (activar Ubicacion en el celular).")
-        }
-    }
 }
 
 /**
  * Rastrea la ubicación GPS del teléfono de forma continua mientras se vuela
- * y, cuando se corta la conexión con el dron, guarda, notifica y envía las coordenadas.
+ * y, al desconectar o perder conexión con el dron, guarda y muestra su última ubicación.
  */
 class GpsLocationManager(
     private val context: Context,
     private val onLocationUpdated: (Location?) -> Unit,
-    private val onDisconnectReport: (DisconnectReport) -> Unit,
-    private val onSmsStatus: (String) -> Unit = {}
+    private val onDisconnectReport: (DisconnectReport) -> Unit
 ) {
 
     companion object {
         private const val PREFS = "dronau_gps_prefs"
-        private const val KEY_PHONE = "emergency_phone"
         private const val KEY_LAST_LAT = "last_lost_lat"
         private const val KEY_LAST_LON = "last_lost_lon"
         private const val KEY_LAST_ACC = "last_lost_acc"
@@ -99,7 +80,6 @@ class GpsLocationManager(
         private const val KEY_LAST_REASON = "last_lost_reason"
         private const val CHANNEL_ID = "dron_gps_lost"
         private const val NOTIF_ID = 7001
-        private const val ACTION_SMS_SENT = "com.dron.app.SMS_SENT"
     }
 
     private val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
@@ -137,9 +117,6 @@ class GpsLocationManager(
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
-    fun hasSmsPermission(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
-
     fun isGpsEnabled(): Boolean =
         try {
             lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
@@ -147,13 +124,6 @@ class GpsLocationManager(
         } catch (_: Exception) {
             false
         }
-
-    fun getEmergencyPhone(): String = prefs.getString(KEY_PHONE, "")?.trim().orEmpty()
-
-    fun setEmergencyPhone(phone: String) {
-        val cleaned = phone.trim().replace(" ", "").replace("-", "")
-        prefs.edit().putString(KEY_PHONE, cleaned).apply()
-    }
 
     fun getSavedLastLostReport(): DisconnectReport? {
         if (!prefs.contains(KEY_LAST_LAT) || !prefs.contains(KEY_LAST_LON)) return null
@@ -169,9 +139,7 @@ class GpsLocationManager(
             accuracyMeters = acc,
             timestampText = time,
             battery = null,
-            heightCm = null,
-            smsSentTo = null,
-            smsError = null
+            heightCm = null
         )
     }
 
@@ -225,9 +193,9 @@ class GpsLocationManager(
     }
 
     /**
-     * Se invoca inmediatamente al cortarse la conexión con el dron.
-     * Guarda las coordenadas, envía notificación del sistema, envía SMS si hay número configurado
-     * y notifica a la UI para mostrar el diálogo con acceso a Google Maps y Compartir.
+     * Se invoca al finalizar o cortarse la conexión con el dron.
+     * Guarda la última ubicación GPS, muestra una notificación con enlace al mapa
+     * y abre la alerta en pantalla con las coordenadas exactas.
      */
     fun onDroneDisconnected(reason: String, battery: Int? = null, heightCm: Int? = null) {
         if (lastLocation == null) seedLastKnown()
@@ -244,33 +212,6 @@ class GpsLocationManager(
                 .apply()
         }
 
-        var smsSentTo: String? = null
-        var smsError: String? = null
-        val phone = getEmergencyPhone()
-        if (phone.isNotEmpty()) {
-            if (hasSmsPermission()) {
-                val tmpReport = DisconnectReport(
-                    reason = reason,
-                    latitude = loc?.latitude,
-                    longitude = loc?.longitude,
-                    accuracyMeters = loc?.takeIf { it.hasAccuracy() }?.accuracy,
-                    timestampText = nowStr,
-                    battery = battery,
-                    heightCm = heightCm,
-                    smsSentTo = null,
-                    smsError = null
-                )
-                try {
-                    sendSms(phone, tmpReport.smsMessage())
-                    smsSentTo = phone
-                } catch (e: Exception) {
-                    smsError = e.message ?: "Error al enviar SMS"
-                }
-            } else {
-                smsError = "Falta permiso de SMS para envío automático"
-            }
-        }
-
         val report = DisconnectReport(
             reason = reason,
             latitude = loc?.latitude,
@@ -278,84 +219,24 @@ class GpsLocationManager(
             accuracyMeters = loc?.takeIf { it.hasAccuracy() }?.accuracy,
             timestampText = nowStr,
             battery = battery,
-            heightCm = heightCm,
-            smsSentTo = smsSentTo,
-            smsError = smsError
+            heightCm = heightCm
         )
 
         postNotification(report)
         onDisconnectReport(report)
     }
 
-    private fun sendSms(phone: String, message: String) {
-        val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val base = context.getSystemService(SmsManager::class.java)
-            val subId = SmsManager.getDefaultSmsSubscriptionId()
-            if (subId != android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
-                base.createForSubscriptionId(subId)
-            } else base
-        } else {
-            val subId = SmsManager.getDefaultSmsSubscriptionId()
-            @Suppress("DEPRECATION")
-            if (subId != android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
-                SmsManager.getSmsManagerForSubscriptionId(subId)
-            } else {
-                SmsManager.getDefault()
-            }
-        }
-        val action = "${ACTION_SMS_SENT}_${System.currentTimeMillis()}"
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) {
-                try { context.unregisterReceiver(this) } catch (_: Exception) {}
-                val statusMsg = when (resultCode) {
-                    Activity.RESULT_OK -> "SMS enviado correctamente a $phone"
-                    SmsManager.RESULT_ERROR_NO_SERVICE -> "SMS falló: sin señal celular"
-                    SmsManager.RESULT_ERROR_RADIO_OFF -> "SMS falló: modo avión activado"
-                    else -> "SMS bloqueado o rechazado por operador/MIUI (cód. $resultCode). Usá 'Abrir app SMS'."
-                }
-                onSmsStatus(statusMsg)
-            }
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(receiver, IntentFilter(action), Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                @Suppress("DEPRECATION")
-                context.registerReceiver(receiver, IntentFilter(action))
-            }
-        } catch (_: Exception) {}
-
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val sentIntent = PendingIntent.getBroadcast(context, 0, Intent(action), flags)
-        smsManager.sendTextMessage(phone, null, message, sentIntent, null)
-    }
-
-    fun openSmsApp(phone: String, report: DisconnectReport) {
-        val uri = Uri.parse("smsto:${Uri.encode(phone)}")
-        val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
-            putExtra("sms_body", report.smsMessage())
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        try {
-            context.startActivity(intent)
-        } catch (_: Exception) {
-            shareCoordinates(report)
-        }
-    }
-
     private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                "Alertas GPS de desconexión del dron",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Envía las coordenadas GPS cuando se corta la conexión con el dron."
-                enableVibration(true)
-            }
-            nm.createNotificationChannel(ch)
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            "Ubicación GPS del dron",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Muestra las últimas coordenadas GPS al desconectarse del dron."
+            enableVibration(true)
         }
+        nm.createNotificationChannel(ch)
     }
 
     @SuppressLint("MissingPermission")
@@ -368,26 +249,18 @@ class GpsLocationManager(
         try {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val mapIntent = buildOpenMapIntent(report)
-            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val pending = mapIntent?.let { PendingIntent.getActivity(context, 0, it, flags) }
 
             val shortText = if (report.latitude != null && report.longitude != null) {
                 "Última ubicación: ${report.coordsText()} (tocá para abrir mapa)"
             } else {
-                "Conexión perdida sin señal GPS activa."
+                "Desconexión registrada sin señal GPS activa."
             }
 
-            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Notification.Builder(context, CHANNEL_ID)
-            } else {
-                @Suppress("DEPRECATION")
-                Notification.Builder(context)
-            }
-
-            builder
+            val builder = Notification.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_gps)
-                .setContentTitle("Dron desconectado - Coordenadas GPS")
+                .setContentTitle("Última ubicación del dron")
                 .setContentText(shortText)
                 .setStyle(Notification.BigTextStyle().bigText(report.shareMessage()))
                 .setAutoCancel(true)
@@ -423,12 +296,12 @@ class GpsLocationManager(
     fun shareCoordinates(report: DisconnectReport) {
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "Coordenadas GPS - DronAU")
+            putExtra(Intent.EXTRA_SUBJECT, "Última ubicación del dron - DronAU")
             putExtra(Intent.EXTRA_TEXT, report.shareMessage())
         }
         try {
             context.startActivity(
-                Intent.createChooser(send, "Enviar coordenadas del dron")
+                Intent.createChooser(send, "Compartir ubicación del dron")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
         } catch (_: Exception) {}

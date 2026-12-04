@@ -1,5 +1,8 @@
 package com.dron.app
 
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -7,11 +10,12 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -22,20 +26,26 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 
 /**
- * Pantalla de bloqueo obligatoria con huella digital del dispositivo.
- * - No permite acceder a la app hasta validar la huella.
- * - No impone límite de intentos fallidos: siempre permite reintentar
- *   (y si el sensor de Android entra en pausa temporal de 30s por seguridad del hardware,
- *   muestra una cuenta regresiva y relanza el escáner automáticamente).
+ * Pantalla de bloqueo obligatoria:
+ * - En celulares con huella digital registrada: exige huella (sin límite de fallas, con reintento automático tras pausa de 30s).
+ * - En celulares sin sensor de huella (o sin huella registrada): exige código/PIN
+ *   (PIN/clave del sistema si existe, o un código numérico propio de la app), también sin límite de fallas.
  */
 class BiometricGate(
     private val activity: FragmentActivity,
     private val onUnlocked: () -> Unit
 ) {
 
+    companion object {
+        const val REQ_DEVICE_CREDENTIAL = 301
+        private const val LOCK_PREFS = "dronau_lock_prefs"
+        private const val KEY_APP_PIN = "app_access_pin"
+    }
+
     private val ui = Handler(Looper.getMainLooper())
-    private val authenticators =
+    private val bioAuthenticators =
         BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK
+    private val prefs = activity.getSharedPreferences(LOCK_PREFS, Context.MODE_PRIVATE)
 
     var isUnlocked: Boolean = false
         private set
@@ -47,7 +57,9 @@ class BiometricGate(
     private lateinit var overlayView: FrameLayout
     private lateinit var tvStatus: TextView
     private lateinit var btnScan: Button
-    private lateinit var btnSettings: Button
+    private lateinit var pinBox: LinearLayout
+    private lateinit var etPin: EditText
+    private lateinit var btnPinSubmit: Button
     private lateinit var iconCircle: FrameLayout
 
     private val biometricPrompt: BiometricPrompt = BiometricPrompt(
@@ -55,27 +67,18 @@ class BiometricGate(
         ContextCompat.getMainExecutor(activity),
         object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                promptActive = false
-                cancelLockoutTimer()
-                isUnlocked = true
-                overlayView.visibility = View.GONE
-                onUnlocked()
+                unlockNow()
             }
 
             override fun onAuthenticationFailed() {
-                // Sin límite de fallas en la app: avisamos y seguimos esperando intentos.
-                setLockStatus("Huella no reconocida. Intentá nuevamente (sin límite de intentos).", "#FFB74D")
+                setLockStatus("Verificación fallida. Intentá nuevamente (sin límite de intentos).", "#FFB74D")
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                 promptActive = false
                 if (isUnlocked) return
                 when (errorCode) {
-                    BiometricPrompt.ERROR_LOCKOUT -> {
-                        // El hardware de Android aplica una pausa de 30s tras 5 fallos seguidos del sensor.
-                        // No bloqueamos al usuario: hacemos cuenta regresiva y reabrimos automáticamente.
-                        startLockoutAutoRetry(30)
-                    }
+                    BiometricPrompt.ERROR_LOCKOUT -> startLockoutAutoRetry(30)
                     BiometricPrompt.ERROR_LOCKOUT_PERMANENT -> {
                         setLockStatus(
                             "El sistema pausó el sensor de huella. Desbloqueá el celular una vez con tu clave y tocá \"ESCANEAR HUELLA\".",
@@ -86,13 +89,12 @@ class BiometricGate(
                     BiometricPrompt.ERROR_NEGATIVE_BUTTON,
                     BiometricPrompt.ERROR_CANCELED,
                     BiometricPrompt.ERROR_TIMEOUT -> {
-                        setLockStatus(
-                            "Se requiere huella digital para ingresar. Tocá el botón para escanear.",
-                            "#C9C4C2"
-                        )
+                        setLockStatus("Se requiere autenticación para ingresar. Tocá el botón para reintentar.", "#C9C4C2")
                     }
-                    BiometricPrompt.ERROR_NO_BIOMETRICS -> {
-                        showEnrollRequired()
+                    BiometricPrompt.ERROR_NO_BIOMETRICS,
+                    BiometricPrompt.ERROR_HW_NOT_PRESENT,
+                    BiometricPrompt.ERROR_HW_UNAVAILABLE -> {
+                        enterCodeFallbackMode(autoLaunchDevicePin = false)
                     }
                     else -> {
                         setLockStatus("Error del sensor: $errString. Tocá para reintentar.", "#FFB74D")
@@ -101,6 +103,14 @@ class BiometricGate(
             }
         }
     )
+
+    private fun unlockNow() {
+        promptActive = false
+        cancelLockoutTimer()
+        isUnlocked = true
+        overlayView.visibility = View.GONE
+        onUnlocked()
+    }
 
     private fun dp(v: Int) = (v * activity.resources.displayMetrics.density).toInt()
 
@@ -127,13 +137,12 @@ class BiometricGate(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = rounded(Color.parseColor("#272221"), 28, Color.parseColor("#3A3433"))
-            setPadding(dp(32), dp(24), dp(32), dp(24))
+            setPadding(dp(28), dp(20), dp(28), dp(20))
             layoutParams = FrameLayout.LayoutParams(dp(440), WRAP).apply {
                 gravity = Gravity.CENTER
             }
         }
 
-        // Encabezado con logo
         val header = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -141,7 +150,7 @@ class BiometricGate(
         header.addView(ImageView(activity).apply {
             setImageResource(R.drawable.logo)
             scaleType = ImageView.ScaleType.FIT_CENTER
-        }, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(12) })
+        }, LinearLayout.LayoutParams(dp(38), dp(38)).apply { rightMargin = dp(12) })
         header.addView(TextView(activity).apply {
             text = "DronAU  •  Acceso Seguro"
             textSize = 20f
@@ -150,28 +159,27 @@ class BiometricGate(
         })
         card.addView(header)
 
-        // Círculo con ícono de huella tocable
         iconCircle = FrameLayout(activity).apply {
-            background = rounded(Color.parseColor("#332D2C"), 48, Color.parseColor("#3F8B4C"))
-            layoutParams = LinearLayout.LayoutParams(dp(92), dp(92)).apply {
-                topMargin = dp(18)
-                bottomMargin = dp(14)
+            background = rounded(Color.parseColor("#332D2C"), 44, Color.parseColor("#3F8B4C"))
+            layoutParams = LinearLayout.LayoutParams(dp(80), dp(80)).apply {
+                topMargin = dp(14)
+                bottomMargin = dp(12)
             }
-            setOnClickListener { promptFingerprint() }
+            setOnClickListener { promptAuth() }
         }
         iconCircle.addView(ImageView(activity).apply {
             setImageResource(R.drawable.ic_fingerprint)
             scaleType = ImageView.ScaleType.FIT_CENTER
-        }, FrameLayout.LayoutParams(dp(56), dp(56)).apply { gravity = Gravity.CENTER })
+        }, FrameLayout.LayoutParams(dp(48), dp(48)).apply { gravity = Gravity.CENTER })
         card.addView(iconCircle)
 
         tvStatus = TextView(activity).apply {
             text = "Colocá tu huella digital para ingresar a la aplicación."
-            textSize = 14f
+            textSize = 13.5f
             setTextColor(Color.parseColor("#C9C4C2"))
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply {
-                bottomMargin = dp(16)
+                bottomMargin = dp(12)
             }
         }
         card.addView(tvStatus)
@@ -183,43 +191,67 @@ class BiometricGate(
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             stateListAnimator = null
-            background = rounded(Color.parseColor("#3F8B4C"), 26)
-            layoutParams = LinearLayout.LayoutParams(MATCH, dp(48))
-            setOnClickListener { promptFingerprint() }
+            background = rounded(Color.parseColor("#3F8B4C"), 24)
+            layoutParams = LinearLayout.LayoutParams(MATCH, dp(46))
+            setOnClickListener { promptAuth() }
         }
         card.addView(btnScan)
 
-        btnSettings = Button(activity).apply {
-            text = "CONFIGURAR HUELLA EN EL CELULAR"
+        // Contenedor de código numérico para teléfonos sin huella digital (ni clave de sistema)
+        pinBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) }
+        }
+        etPin = EditText(activity).apply {
+            hint = "Ingresá el código (4 dígitos o más)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#9E9896"))
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            gravity = Gravity.CENTER
+            textSize = 16f
+            background = rounded(Color.parseColor("#332D2C"), 16, Color.parseColor("#554D4B"))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP)
+        }
+        pinBox.addView(etPin)
+
+        btnPinSubmit = Button(activity).apply {
+            text = "INGRESAR CON CÓDIGO"
             setTextColor(Color.WHITE)
             isAllCaps = true
-            textSize = 12f
+            textSize = 13.5f
             typeface = Typeface.DEFAULT_BOLD
             stateListAnimator = null
-            background = rounded(Color.parseColor("#0277BD"), 24)
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(MATCH, dp(44)).apply { topMargin = dp(10) }
-            setOnClickListener { openBiometricSettings() }
+            background = rounded(Color.parseColor("#3F8B4C"), 24)
+            layoutParams = LinearLayout.LayoutParams(MATCH, dp(46)).apply { topMargin = dp(10) }
+            setOnClickListener { onPinSubmit() }
         }
-        card.addView(btnSettings)
+        pinBox.addView(btnPinSubmit)
+        card.addView(pinBox)
 
         overlayView.addView(card)
         return overlayView
     }
 
-    fun promptFingerprint() {
+    /** Inicia la verificación: huella si está disponible, o código/PIN si el celular no tiene huella. */
+    fun promptFingerprint() = promptAuth()
+
+    private fun promptAuth() {
         if (isUnlocked || promptActive) return
         val bm = BiometricManager.from(activity)
-        when (bm.canAuthenticate(authenticators)) {
+        when (bm.canAuthenticate(bioAuthenticators)) {
             BiometricManager.BIOMETRIC_SUCCESS -> {
-                btnSettings.visibility = View.GONE
+                pinBox.visibility = View.GONE
+                btnScan.visibility = View.VISIBLE
+                btnScan.text = "ESCANEAR HUELLA"
                 cancelLockoutTimer()
                 setLockStatus("Escaneando huella digital…", "#C9C4C2")
                 val info = BiometricPrompt.PromptInfo.Builder()
                     .setTitle("Ingreso a DronAU")
                     .setSubtitle("Verificá tu huella digital para controlar el dron")
                     .setNegativeButtonText("Cerrar diálogo")
-                    .setAllowedAuthenticators(authenticators)
+                    .setAllowedAuthenticators(bioAuthenticators)
                     .setConfirmationRequired(false)
                     .build()
                 promptActive = true
@@ -230,51 +262,128 @@ class BiometricGate(
                     setLockStatus("No se pudo abrir el sensor: ${e.message}. Tocá para reintentar.", "#FFB74D")
                 }
             }
-            BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> {
-                showEnrollRequired()
-            }
-            BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE -> {
-                btnSettings.visibility = View.GONE
-                setLockStatus(
-                    "Este dispositivo no tiene sensor de huella digital disponible.",
-                    "#EF5350"
-                )
-            }
-            BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE -> {
-                btnSettings.visibility = View.GONE
-                setLockStatus(
-                    "Sensor de huella temporalmente no disponible. Reintentá en unos segundos.",
-                    "#FFB74D"
-                )
-            }
             else -> {
-                setLockStatus("Sensor biométrico no listo. Tocá \"ESCANEAR HUELLA\" para reintentar.", "#FFB74D")
+                // Celular sin sensor de huella o sin huella registrada -> acceso con código / PIN
+                enterCodeFallbackMode(autoLaunchDevicePin = true)
             }
         }
     }
 
-    private fun showEnrollRequired() {
-        btnSettings.visibility = View.VISIBLE
-        setLockStatus(
-            "No hay huellas digitales registradas en este celular. Registrá una en Ajustes y luego tocá \"ESCANEAR HUELLA\".",
-            "#FFB74D"
-        )
-    }
+    private fun enterCodeFallbackMode(autoLaunchDevicePin: Boolean) {
+        val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val hasDevicePin = km?.isDeviceSecure == true
 
-    private fun openBiometricSettings() {
-        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Intent(Settings.ACTION_BIOMETRIC_ENROLL).apply {
-                putExtra(Settings.EXTRA_BIOMETRIC_AUTHENTICATORS_ALLOWED, authenticators)
+        if (hasDevicePin) {
+            pinBox.visibility = View.GONE
+            btnScan.visibility = View.VISIBLE
+            btnScan.text = "INGRESAR CON CÓDIGO / PIN"
+            setLockStatus(
+                "Este celular no tiene huella activa. Ingresá el código o PIN del celular (sin límite de intentos).",
+                "#C9C4C2"
+            )
+            if (autoLaunchDevicePin) {
+                launchDeviceCredentialPrompt()
             }
         } else {
-            Intent(Settings.ACTION_SECURITY_SETTINGS)
+            // El celular tampoco tiene bloqueo de pantalla: usamos un código numérico propio de la app
+            btnScan.visibility = View.GONE
+            pinBox.visibility = View.VISIBLE
+            val savedPin = prefs.getString(KEY_APP_PIN, null)
+            if (savedPin.isNullOrEmpty()) {
+                btnPinSubmit.text = "CREAR CÓDIGO Y ENTRAR"
+                setLockStatus(
+                    "Este celular no tiene huella ni clave. Creá un código numérico (mín. 4 dígitos) para proteger la app.",
+                    "#81D4FA"
+                )
+            } else {
+                btnPinSubmit.text = "INGRESAR CON CÓDIGO"
+                setLockStatus(
+                    "Ingresá tu código de acceso para entrar (sin límite de intentos).",
+                    "#C9C4C2"
+                )
+            }
         }
-        try {
-            activity.startActivity(intent)
-        } catch (_: Exception) {
+    }
+
+    private fun launchDeviceCredentialPrompt() {
+        if (isUnlocked || promptActive) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val info = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Ingreso a DronAU")
+                .setSubtitle("Ingresá el código / PIN del celular")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                .build()
+            promptActive = true
             try {
-                activity.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
-            } catch (_: Exception) {}
+                biometricPrompt.authenticate(info)
+            } catch (_: Exception) {
+                promptActive = false
+                launchLegacyKeyguardPin()
+            }
+        } else {
+            launchLegacyKeyguardPin()
+        }
+    }
+
+    private fun launchLegacyKeyguardPin() {
+        val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return
+        @Suppress("DEPRECATION")
+        val intent = km.createConfirmDeviceCredentialIntent(
+            "Ingreso a DronAU",
+            "Ingresá el código / PIN del celular"
+        )
+        if (intent != null) {
+            promptActive = true
+            try {
+                @Suppress("DEPRECATION")
+                activity.startActivityForResult(intent, REQ_DEVICE_CREDENTIAL)
+            } catch (_: Exception) {
+                promptActive = false
+                showInAppPinDirectly()
+            }
+        } else {
+            showInAppPinDirectly()
+        }
+    }
+
+    private fun showInAppPinDirectly() {
+        btnScan.visibility = View.GONE
+        pinBox.visibility = View.VISIBLE
+        val savedPin = prefs.getString(KEY_APP_PIN, null)
+        btnPinSubmit.text = if (savedPin.isNullOrEmpty()) "CREAR CÓDIGO Y ENTRAR" else "INGRESAR CON CÓDIGO"
+        setLockStatus("Ingresá tu código numérico para entrar.", "#C9C4C2")
+    }
+
+    fun handleActivityResult(requestCode: Int, resultCode: Int): Boolean {
+        if (requestCode != REQ_DEVICE_CREDENTIAL) return false
+        promptActive = false
+        if (resultCode == Activity.RESULT_OK) {
+            unlockNow()
+        } else {
+            setLockStatus("Código cancelado o incorrecto. Tocá el botón para reintentar.", "#FFB74D")
+        }
+        return true
+    }
+
+    private fun onPinSubmit() {
+        val entered = etPin.text.toString().trim()
+        val savedPin = prefs.getString(KEY_APP_PIN, null)
+        if (savedPin.isNullOrEmpty()) {
+            if (entered.length < 4) {
+                setLockStatus("El código debe tener al menos 4 números.", "#FFB74D")
+                return
+            }
+            prefs.edit().putString(KEY_APP_PIN, entered).apply()
+            etPin.setText("")
+            unlockNow()
+        } else {
+            if (entered == savedPin) {
+                etPin.setText("")
+                unlockNow()
+            } else {
+                etPin.setText("")
+                setLockStatus("Código incorrecto. Intentá nuevamente (sin límite de intentos).", "#EF5350")
+            }
         }
     }
 
@@ -292,7 +401,7 @@ class BiometricGate(
                     retryCountdown--
                     ui.postDelayed(this, 1000L)
                 } else {
-                    promptFingerprint()
+                    promptAuth()
                 }
             }
         }
@@ -307,8 +416,10 @@ class BiometricGate(
 
     private fun setLockStatus(msg: String, colorHex: String) {
         ui.post {
-            tvStatus.text = msg
-            tvStatus.setTextColor(Color.parseColor(colorHex))
+            if (::tvStatus.isInitialized) {
+                tvStatus.text = msg
+                tvStatus.setTextColor(Color.parseColor(colorHex))
+            }
         }
     }
 
