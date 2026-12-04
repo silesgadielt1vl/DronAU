@@ -81,6 +81,7 @@ class MainActivity : FragmentActivity() {
     private lateinit var gpsManager: GpsLocationManager
 
     @Volatile private var connected = false
+    @Volatile private var takingOff = false
     private var analyzing = false
     private var following = false
     private var detecting = false
@@ -305,7 +306,7 @@ class MainActivity : FragmentActivity() {
             layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) }
         }
         val btnGpsConfig = Button(this).apply {
-            text = "GPS: Config. SMS / Última posición"
+            text = "Ubicación GPS / Número SMS"
             setTextColor(Color.WHITE)
             isAllCaps = false
             textSize = 11f
@@ -466,6 +467,9 @@ class MainActivity : FragmentActivity() {
                 if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED && phone != null) {
                     gpsManager.setEmergencyPhone(phone)
                     updateGpsLabel(gpsManager.lastLocation)
+                } else {
+                    setStatus("SMS automático desactivado (permiso denegado)")
+                    updateGpsLabel(gpsManager.lastLocation)
                 }
             }
         }
@@ -499,32 +503,36 @@ class MainActivity : FragmentActivity() {
             setPadding(dp(20), dp(14), dp(20), dp(8))
         }
         val currentLoc = gpsManager.lastLocation
-        val liveStr = if (currentLoc != null) {
-            String.format(Locale.US, "Ubicación actual:\n%.6f, %.6f", currentLoc.latitude, currentLoc.longitude)
-        } else {
-            "Ubicación actual: buscando señal GPS…"
+        val liveStr = when {
+            currentLoc != null -> String.format(Locale.US, "GPS actual: %.6f, %.6f", currentLoc.latitude, currentLoc.longitude)
+            !gpsManager.isGpsEnabled() -> "GPS actual: activá la Ubicación del celular"
+            else -> "GPS actual: buscando señal…"
         }
         box.addView(TextView(this).apply {
-            text = "$liveStr\n\nNúmero opcional para enviar SMS automático cuando se corte la conexión con el dron (dejalo vacío si solo querés alerta y compartir):"
-            textSize = 13f
+            text = "$liveStr\n\nPoné tu número para recibir por SMS la ubicación del dron cuando se desconecte:"
+            textSize = 14f
         })
         val input = EditText(this).apply {
-            hint = "Ej: +5491112345678"
+            hint = "Tu número (ej: 1123456789)"
             inputType = InputType.TYPE_CLASS_PHONE
             setText(gpsManager.getEmergencyPhone())
         }
         box.addView(input)
+        box.addView(TextView(this).apply {
+            text = "(Opcional: si lo dejás vacío, igual te avisa en pantalla)"
+            textSize = 11f
+        })
 
         val lastLost = gpsManager.getSavedLastLostReport()
         if (lastLost != null) {
             box.addView(TextView(this).apply {
-                text = "\nÚltima desconexión guardada:\n${lastLost.coordsText()} (${lastLost.timestampText})"
+                text = "\nÚltima ubicación guardada:\n${lastLost.coordsText()} (${lastLost.timestampText})"
                 textSize = 12f
             })
         }
 
         val builder = AlertDialog.Builder(this)
-            .setTitle("GPS y Alerta de Desconexión")
+            .setTitle("Ubicación del dron (GPS)")
             .setView(box)
             .setPositiveButton("Guardar") { _, _ ->
                 val phone = input.text.toString().trim()
@@ -536,7 +544,6 @@ class MainActivity : FragmentActivity() {
                     updateGpsLabel(gpsManager.lastLocation)
                 } else {
                     pendingSmsPhone = phone
-                    gpsManager.setEmergencyPhone(phone)
                     ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.SEND_SMS), REQ_SMS)
                 }
             }
@@ -797,9 +804,15 @@ class MainActivity : FragmentActivity() {
     private fun onTakeoff() {
         val c = client
         if (!connected || c == null) { setStatus("Primero conectá al Tello"); return }
+        if (takingOff) return
+        takingOff = true
+        btnTakeoff.isEnabled = false
         setStatus("Despegando…")
         Thread {
-            val ok = c.takeoff()
+            val ok = try { c.takeoff() } finally {
+                takingOff = false
+                ui.post { btnTakeoff.isEnabled = true }
+            }
             setStatus(if (ok) "En vuelo" else "Error al despegar")
         }.start()
     }
@@ -846,6 +859,7 @@ class MainActivity : FragmentActivity() {
         biometricGate.destroy()
         voiceManager.destroy()
         gpsManager.stopTracking()
+        tracker.close()
         client?.setRc(0, 0, 0, 0)
         decoder?.stop()
         client?.close()

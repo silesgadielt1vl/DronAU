@@ -27,18 +27,19 @@ class AutoFollowController {
     }
 
     /** Devuelve (upDown, yaw). */
-    fun compute(box: Rect?, w: Int, h: Int): Pair<Int, Int> {
-        val now = System.currentTimeMillis()
+    fun compute(box: Rect?, w: Int, h: Int, nowMs: Long = System.currentTimeMillis()): Pair<Int, Int> {
         if (box == null) {
-            if (now - lastSeen > lostTimeoutMs) {
+            if (nowMs - lastSeen > lostTimeoutMs) {
                 sYaw = 0f
                 sUp = 0f
             }
             return Pair(sUp.toInt(), sYaw.toInt())
         }
-        lastSeen = now
-        val errX = (box.exactCenterX() - w / 2f) / (w / 2f)
-        val errY = (box.exactCenterY() - h / 2f) / (h / 2f)
+        lastSeen = nowMs
+        val cx = (box.left + box.right) * 0.5f
+        val cy = (box.top + box.bottom) * 0.5f
+        val errX = (cx - w / 2f) / (w / 2f)
+        val errY = (cy - h / 2f) / (h / 2f)
 
         val targetYaw = if (kotlin.math.abs(errX) < deadX) 0f else (errX * kYaw).coerceIn(-maxYaw.toFloat(), maxYaw.toFloat())
         val targetUp = if (kotlin.math.abs(errY) < deadY) 0f else (-errY * kUp).coerceIn(-maxUp.toFloat(), maxUp.toFloat())

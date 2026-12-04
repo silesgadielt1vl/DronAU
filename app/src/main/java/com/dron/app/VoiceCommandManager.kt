@@ -190,13 +190,19 @@ class VoiceCommandManager(
         }
 
         private fun hasAny(text: String, vararg phrases: String): Boolean {
+            val padded = " $text "
             for (p in phrases) {
-                if (text == p || text.contains(p)) return true
+                if (padded.contains(" $p ")) return true
             }
             return false
         }
 
         private fun matchSingle(t: String): VoiceAction? {
+            // 0) Guardas de seguridad contra negaciones o comandos opuestos
+            if (hasAny(t, "desconectar", "desconecta", "no despegar", "no despega", "no volar", "no subir", "no aterrizar")) {
+                return null
+            }
+
             // 1) Pantalla completa (primero salir para no confundir con entrar)
             if (hasAny(
                     t,

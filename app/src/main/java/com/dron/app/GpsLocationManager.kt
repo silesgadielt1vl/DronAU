@@ -87,7 +87,6 @@ class GpsLocationManager(
 
     private val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    private val timeFmt = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault())
 
     @Volatile
     var lastLocation: Location? = null
@@ -105,8 +104,12 @@ class GpsLocationManager(
 
         @Deprecated("Deprecated in Android API 29")
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-        override fun onProviderEnabled(provider: String) {}
-        override fun onProviderDisabled(provider: String) {}
+        override fun onProviderEnabled(provider: String) {
+            onLocationUpdated(lastLocation)
+        }
+        override fun onProviderDisabled(provider: String) {
+            onLocationUpdated(if (isGpsEnabled()) lastLocation else null)
+        }
     }
 
     init {
@@ -211,7 +214,7 @@ class GpsLocationManager(
     fun onDroneDisconnected(reason: String, battery: Int? = null, heightCm: Int? = null) {
         if (lastLocation == null) seedLastKnown()
         val loc = lastLocation
-        val nowStr = timeFmt.format(Date())
+        val nowStr = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date())
 
         if (loc != null) {
             prefs.edit()

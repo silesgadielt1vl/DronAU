@@ -72,4 +72,9 @@ class PersonTracker {
         )
         return if (out.width() > 4 && out.height() > 4) out else null
     }
+
+    fun close() {
+        try { pose.close() } catch (_: Exception) {}
+        try { face.close() } catch (_: Exception) {}
+    }
 }

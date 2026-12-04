@@ -177,7 +177,7 @@ class TelloClient(private val network: Network?) {
         }, "tello-watchdog").apply { isDaemon = true }.start()
     }
 
-    private fun parseState(raw: String) {
+    internal fun parseState(raw: String) {
         for (part in raw.split(';')) {
             val idx = part.indexOf(':')
             if (idx <= 0) continue
@@ -200,10 +200,13 @@ class TelloClient(private val network: Network?) {
     fun takeoff(): Boolean {
         rcPaused = true
         setRc(0, 0, 0, 0)
-        val ok = sendWait("takeoff", 12000)
-        if (ok) flying = true
-        rcPaused = false
-        return ok
+        return try {
+            val ok = sendWait("takeoff", 12000)
+            if (ok) flying = true
+            ok
+        } finally {
+            rcPaused = false
+        }
     }
 
     fun land(): Boolean {
@@ -223,7 +226,7 @@ class TelloClient(private val network: Network?) {
         Thread { sendWait(cmd, 2000) }.start()
     }
 
-    private fun nalType(b: ByteArray): Int {
+    internal fun nalType(b: ByteArray): Int {
         if (b.size > 5 && b[0] == 0.toByte() && b[1] == 0.toByte()) {
             if (b[2] == 1.toByte()) return b[3].toInt() and 0x1f
             if (b[2] == 0.toByte() && b[3] == 1.toByte()) return b[4].toInt() and 0x1f
