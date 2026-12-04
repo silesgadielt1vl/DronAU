@@ -35,6 +35,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -60,10 +61,12 @@ class MainActivity : FragmentActivity() {
     private lateinit var topVideoActions: LinearLayout
     private lateinit var btnFull: Button
     private lateinit var btnLandQuick: Button
+    private lateinit var tvBatteryHud: TextView
     private lateinit var btnMic: ImageButton
     private lateinit var btnMicFull: ImageButton
     private lateinit var confirmFollowBanner: LinearLayout
     private lateinit var tvEstado: TextView
+    private lateinit var tvBateria: TextView
     private lateinit var tvPersona: TextView
     private lateinit var tvVoz: TextView
     private lateinit var tvGps: TextView
@@ -96,6 +99,8 @@ class MainActivity : FragmentActivity() {
     private var surfaceTex: SurfaceTexture? = null
     private var pendingVoiceStart = false
     private var pendingSmsPhone: String? = null
+    private var lowBatWarned20 = false
+    private var lowBatWarned10 = false
 
     // Confirmación de seguimiento al detectar persona
     private var followPromptVisible = false
@@ -128,7 +133,13 @@ class MainActivity : FragmentActivity() {
         gpsManager = GpsLocationManager(
             context = this,
             onLocationUpdated = { loc -> updateGpsLabel(loc) },
-            onDisconnectReport = { report -> ui.post { showDisconnectAlertDialog(report) } }
+            onDisconnectReport = { report -> ui.post { showDisconnectAlertDialog(report) } },
+            onSmsStatus = { msg ->
+                ui.post {
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    setStatus(msg)
+                }
+            }
         )
 
         voiceManager = VoiceCommandManager(
@@ -224,7 +235,8 @@ class MainActivity : FragmentActivity() {
         val pad = dp(sizeDp / 4)
         setPadding(pad, pad, pad, pad)
         contentDescription = "Comando por voz"
-        background = rounded(Color.parseColor("#0277BD"), sizeDp / 2)
+        // Inactivo = rojo; activo (escuchando) = verde
+        background = rounded(Color.parseColor("#D32F2F"), sizeDp / 2)
         setOnClickListener { onMicPressed() }
     }
 
@@ -339,7 +351,20 @@ class MainActivity : FragmentActivity() {
             setPadding(dp(14), 0, dp(14), 0)
             setOnClickListener { toggleFullscreen() }
         }
-        topVideoActions.addView(btnFull, LinearLayout.LayoutParams(WRAP, dp(42)))
+        topVideoActions.addView(btnFull, LinearLayout.LayoutParams(WRAP, dp(42)).apply { rightMargin = dp(8) })
+
+        // Indicador de batería siempre visible en pantalla (incluso en pantalla completa)
+        tvBatteryHud = TextView(this).apply {
+            text = "BAT --%"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#CC263238"), 20, Color.parseColor("#4CAF50"))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            visibility = View.GONE
+        }
+        topVideoActions.addView(tvBatteryHud, LinearLayout.LayoutParams(WRAP, dp(42)))
 
         outerRoot.addView(topVideoActions, FrameLayout.LayoutParams(WRAP, WRAP).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -378,10 +403,12 @@ class MainActivity : FragmentActivity() {
             layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) }
         }
         tvEstado = makeText("Estado: desconectado", 14f, Color.WHITE)
+        tvBateria = makeText("Batería: --", 12.5f, Color.parseColor("#A5D6A7"))
         tvPersona = makeText("Persona: sin análisis", 12f, Color.parseColor("#A9A3A1"))
         tvVoz = makeText("Voz: tocá el micrófono para dar un comando", 11.5f, Color.parseColor("#81D4FA"))
         tvGps = makeText("GPS: esperando permisos…", 11.5f, Color.parseColor("#A5D6A7"))
         statusCard.addView(tvEstado)
+        statusCard.addView(tvBateria)
         statusCard.addView(tvPersona)
         statusCard.addView(tvVoz)
         statusCard.addView(tvGps)
@@ -406,7 +433,7 @@ class MainActivity : FragmentActivity() {
         statusCard.addView(gpsActionRow)
         panel.addView(statusCard)
 
-        btnConn = makeBtn("CONECTAR AL TELLO", Color.parseColor("#3F8B4C"))
+        btnConn = makeBtn("CONECTAR AL TELLO", Color.parseColor("#C62828"))
         btnVideo = makeBtn("INICIAR ANÁLISIS DE VIDEO", Color.parseColor("#0277BD"))
         btnTakeoff = makeBtn("DESPEGAR", Color.parseColor("#3F8B4C"))
         btnLand = makeBtn("ATERRIZAR", Color.parseColor("#8A7B33"))
@@ -440,7 +467,7 @@ class MainActivity : FragmentActivity() {
 
         setContentView(outerRoot)
 
-        btnConn.setOnClickListener { onConnect() }
+        btnConn.setOnClickListener { if (connected) onDisconnectManual() else onConnect() }
         btnVideo.setOnClickListener { if (analyzing) stopVideo() else onStartVideo() }
         btnTakeoff.setOnClickListener { onTakeoff() }
         btnLand.setOnClickListener { onLand() }
@@ -492,10 +519,86 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun updateMicButtons(listening: Boolean) {
-        val color = if (listening) Color.parseColor("#D32F2F") else Color.parseColor("#0277BD")
+        // Activo (escuchando) = verde; inactivo = rojo
+        val color = if (listening) Color.parseColor("#3F8B4C") else Color.parseColor("#D32F2F")
         val stroke = if (listening) Color.WHITE else 0
         btnMic.background = rounded(color, 22, stroke)
         btnMicFull.background = rounded(color, 21, stroke)
+    }
+
+    private fun updateConnectButton() {
+        if (connected) {
+            btnConn.text = "DESCONECTAR"
+            btnConn.background = rounded(Color.parseColor("#3F8B4C"), 26)
+        } else {
+            btnConn.text = "CONECTAR AL TELLO"
+            btnConn.background = rounded(Color.parseColor("#C62828"), 26)
+        }
+    }
+
+    private val batteryRunnable = object : Runnable {
+        override fun run() {
+            if (!connected) return
+            val bat = client?.lastBattery
+            updateBatteryUi(bat)
+            if (bat != null) checkLowBatteryAlert(bat)
+            ui.postDelayed(this, 1000L)
+        }
+    }
+
+    private fun updateBatteryUi(bat: Int?) {
+        if (!connected) {
+            tvBatteryHud.visibility = View.GONE
+            tvBateria.text = "Batería: --"
+            tvBateria.setTextColor(Color.parseColor("#A9A3A1"))
+            return
+        }
+        tvBatteryHud.visibility = View.VISIBLE
+        if (bat == null) {
+            tvBatteryHud.text = "BAT --%"
+            tvBatteryHud.background = rounded(Color.parseColor("#CC263238"), 20, Color.parseColor("#90A4AE"))
+            tvBateria.text = "Batería: leyendo…"
+            tvBateria.setTextColor(Color.parseColor("#C9C4C2"))
+            return
+        }
+        val colorHex = when {
+            bat <= 20 -> "#EF5350"
+            bat <= 35 -> "#FFB74D"
+            else -> "#4CAF50"
+        }
+        val colorInt = Color.parseColor(colorHex)
+        tvBatteryHud.text = "BAT $bat%"
+        tvBatteryHud.setTextColor(Color.WHITE)
+        tvBatteryHud.background = rounded(Color.parseColor("#CC1E1A19"), 20, colorInt)
+        tvBateria.text = "Batería: $bat%"
+        tvBateria.setTextColor(colorInt)
+    }
+
+    private fun checkLowBatteryAlert(bat: Int) {
+        if (isFinishing || isDestroyed) return
+        if (bat <= 10 && !lowBatWarned10) {
+            lowBatWarned10 = true
+            lowBatWarned20 = true
+            showLowBatteryDialog(bat, critical = true)
+        } else if (bat <= 20 && !lowBatWarned20) {
+            lowBatWarned20 = true
+            showLowBatteryDialog(bat, critical = false)
+        }
+    }
+
+    private fun showLowBatteryDialog(bat: Int, critical: Boolean) {
+        val title = if (critical) "Batería crítica ($bat%)" else "Batería baja ($bat%)"
+        val msg = if (critical) {
+            "Al dron le queda solo $bat% de batería y está por apagarse. Tocá ATERRIZAR AHORA para bajarlo de forma segura."
+        } else {
+            "Al dron le queda $bat% de batería. Te recomendamos aterrizar antes de que se apague."
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(msg)
+            .setPositiveButton("ATERRIZAR AHORA") { _, _ -> onLand() }
+            .setNegativeButton("Seguir", null)
+            .show()
     }
 
     private fun executeVoiceAction(action: VoiceAction, spoken: String) {
@@ -667,8 +770,9 @@ class MainActivity : FragmentActivity() {
 
     private fun showDisconnectAlertDialog(report: DisconnectReport) {
         if (isFinishing || isDestroyed) return
+        val phone = gpsManager.getEmergencyPhone()
         val extraSms = when {
-            report.smsSentTo != null -> "\n\nSMS enviado automáticamente a: ${report.smsSentTo}"
+            report.smsSentTo != null -> "\n\nIntentando enviar SMS a: ${report.smsSentTo}"
             report.smsError != null -> "\n\nAviso SMS: ${report.smsError}"
             else -> ""
         }
@@ -676,12 +780,28 @@ class MainActivity : FragmentActivity() {
             .setTitle("Conexión cortada con el dron")
             .setMessage(report.shareMessage() + extraSms)
             .setNegativeButton("Cerrar", null)
-            .setNeutralButton("Enviar / Compartir") { _, _ ->
-                gpsManager.shareCoordinates(report)
-            }
+
         if (report.latitude != null && report.longitude != null) {
             builder.setPositiveButton("Abrir en Mapa") { _, _ ->
                 gpsManager.openInMaps(report)
+            }
+            if (phone.isNotEmpty()) {
+                builder.setNeutralButton("Abrir app SMS") { _, _ ->
+                    gpsManager.openSmsApp(phone, report)
+                }
+            } else {
+                builder.setNeutralButton("Enviar / Compartir") { _, _ ->
+                    gpsManager.shareCoordinates(report)
+                }
+            }
+        } else {
+            if (phone.isNotEmpty()) {
+                builder.setPositiveButton("Abrir app SMS") { _, _ ->
+                    gpsManager.openSmsApp(phone, report)
+                }
+            }
+            builder.setNeutralButton("Enviar / Compartir") { _, _ ->
+                gpsManager.shareCoordinates(report)
             }
         }
         builder.show()
@@ -733,14 +853,32 @@ class MainActivity : FragmentActivity() {
                     if (ok) {
                         client = c
                         connected = true
+                        lowBatWarned20 = false
+                        lowBatWarned10 = false
+                        updateConnectButton()
                         if (fullscreen) btnLandQuick.visibility = View.VISIBLE
                         setStatus("Conectado al Tello")
                         c.startConnectionMonitor {
                             ui.post { handleConnectionLost("El dron dejó de responder") }
                         }
+                        // Consulta inicial de batería para mostrarla de inmediato en pantalla
+                        Thread {
+                            c.sendQuery("battery?", 2000)?.trim()?.toIntOrNull()?.let { b ->
+                                ui.post {
+                                    if (connected) {
+                                        updateBatteryUi(b)
+                                        checkLowBatteryAlert(b)
+                                    }
+                                }
+                            }
+                        }.start()
+                        ui.removeCallbacks(batteryRunnable)
+                        ui.post(batteryRunnable)
                     } else {
                         c.close()
                         connected = false
+                        updateConnectButton()
+                        updateBatteryUi(null)
                         btnLandQuick.visibility = View.GONE
                         setStatus("No se pudo conectar" + if (net == null) " (sin Wi-Fi del Tello)" else "")
                     }
@@ -749,11 +887,38 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    /** Desconexión manual desde el botón verde "DESCONECTAR" (no dispara alerta de pérdida). */
+    private fun onDisconnectManual() {
+        if (!connected) return
+        connected = false
+        ui.removeCallbacks(batteryRunnable)
+        btnLandQuick.visibility = View.GONE
+        updateConnectButton()
+        updateBatteryUi(null)
+
+        following = false
+        follow.reset()
+        updateFollowButton()
+        hideConfirmBanner()
+
+        if (analyzing) stopVideo()
+        client?.setRc(0, 0, 0, 0)
+        client?.close()
+        client = null
+        netCb?.let { try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {} }
+        netCb = null
+        try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
+        setStatus("Desconectado")
+    }
+
     /** Se dispara cuando se corta la conexión con el dron (por Wi-Fi o pérdida de respuesta). */
     private fun handleConnectionLost(reason: String) {
         if (!connected) return
         connected = false
+        ui.removeCallbacks(batteryRunnable)
         btnLandQuick.visibility = View.GONE
+        updateConnectButton()
+        updateBatteryUi(null)
 
         val lastBat = client?.lastBattery
         val lastH = client?.lastHeightCm
@@ -904,8 +1069,8 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             }
-            // 180 ms (~5.5 Hz): seguimiento ágil sin frenar los 30 fps del video
-            ui.postDelayed(this, 180)
+            // 220 ms (~4.5 Hz): seguimiento ágil sin interferir con el decodificador de video
+            ui.postDelayed(this, 220)
         }
     }
 

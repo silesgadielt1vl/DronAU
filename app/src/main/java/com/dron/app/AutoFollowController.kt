@@ -23,15 +23,17 @@ class AutoFollowController {
     private val maxYaw = 45
     private val kLr = 28f
     private val maxLr = 22
-    private val kFb = 75f
-    private val maxFb = 32
+    private val kFb = 80f
+    private val maxFbForward = 32
+    private val maxFbBack = 15
     private val kUp = 45f
     private val maxUp = 25
 
     private val deadX = 0.08f
     private val deadLr = 0.14f
     private val deadY = 0.15f
-    private val targetHeightRatio = 0.52f
+    // A ~1 metro en la cámara gran angular del Tello, el cuerpo/torso ocupa ~72%-92% del alto del cuadro
+    private val targetHeightRatio = 0.82f
     private val deadDist = 0.10f
     private val lostTimeoutMs = 800L
 
@@ -77,10 +79,10 @@ class AutoFollowController {
         val targetLr = if (abs(errX) < deadLr) 0f
         else (errX * kLr).coerceIn(-maxLr.toFloat(), maxLr.toFloat())
 
-        // Solo avanza hacia adelante si la persona está razonablemente centrada horizontalmente
+        // Avanza para acercarse a ~1 m si la persona está lejos; solo retrocede suavemente si queda pegada (<0,7 m)
         val rawFb = if (abs(errDist) < deadDist) 0f
-        else (errDist * kFb).coerceIn(-maxFb.toFloat(), maxFb.toFloat())
-        val targetFb = if (rawFb > 0f && abs(errX) > 0.45f) 0f else rawFb
+        else (errDist * kFb).coerceIn(-maxFbBack.toFloat(), maxFbForward.toFloat())
+        val targetFb = if (rawFb > 0f && abs(errX) > 0.55f) 0f else rawFb
 
         val targetUp = if (abs(errY) < deadY) 0f
         else (-errY * kUp).coerceIn(-maxUp.toFloat(), maxUp.toFloat())

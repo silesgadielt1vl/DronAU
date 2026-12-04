@@ -10,7 +10,10 @@ import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
-/** Decodifica H.264 con MediaCodec en baja latencia y renderiza directo en la Surface. */
+/**
+ * Decodifica H.264 con MediaCodec en baja latencia y renderiza directo en la Surface.
+ * Nunca descarta P-frames sin esperar el próximo keyframe (IDR/SPS), evitando pantallas verdes.
+ */
 class H264VideoDecoder {
 
     private var codec: MediaCodec? = null
@@ -18,6 +21,7 @@ class H264VideoDecoder {
     private var thread: Thread? = null
     private val queue = LinkedBlockingQueue<ByteArray>()
     @Volatile private var running = false
+    @Volatile private var waitingForKeyframe = false
 
     var onFirstFrame: (() -> Unit)? = null
     var onError: ((String) -> Unit)? = null
@@ -32,13 +36,14 @@ class H264VideoDecoder {
     fun start(texture: SurfaceTexture) {
         stop()
         decodedFrames = 0
+        waitingForKeyframe = false
         val s = Surface(texture)
         surface = s
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 960, 720).apply {
             setByteBuffer("csd-0", ByteBuffer.wrap(sps))
             setByteBuffer("csd-1", ByteBuffer.wrap(pps))
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
-            setInteger(MediaFormat.KEY_PRIORITY, 0) // prioridad tiempo real
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
@@ -47,7 +52,6 @@ class H264VideoDecoder {
         try {
             c.configure(format, s, null, 0)
         } catch (_: Exception) {
-            // Respaldo si algún decodificador OEM rechaza KEY_LOW_LATENCY
             val fallback = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 960, 720).apply {
                 setByteBuffer("csd-0", ByteBuffer.wrap(sps))
                 setByteBuffer("csd-1", ByteBuffer.wrap(pps))
@@ -65,10 +69,47 @@ class H264VideoDecoder {
         }, "tello-decoder").apply { isDaemon = true; start() }
     }
 
+    /** Devuelve true si el frame contiene un NAL IDR (5) o SPS (7), seguro para reiniciar decodificación limpia. */
+    private fun containsKeyframe(b: ByteArray): Boolean {
+        var i = 0
+        val limit = b.size - 4
+        while (i < limit) {
+            if (b[i] == 0.toByte() && b[i + 1] == 0.toByte()) {
+                val nalIdx = when {
+                    b[i + 2] == 1.toByte() -> i + 3
+                    b[i + 2] == 0.toByte() && b[i + 3] == 1.toByte() && i + 4 < b.size -> i + 4
+                    else -> -1
+                }
+                if (nalIdx >= 0) {
+                    val t = b[nalIdx].toInt() and 0x1f
+                    if (t == 5 || t == 7) return true
+                    i = nalIdx
+                    continue
+                }
+            }
+            i++
+        }
+        return false
+    }
+
     fun feed(data: ByteArray) {
         if (!running) return
-        // Mantiene la cola chica (máx 6 frames ~200 ms) para evitar retraso acumulado en el video
-        if (queue.size >= 6) queue.clear()
+        val isKey = containsKeyframe(data)
+        if (waitingForKeyframe) {
+            if (!isKey) return
+            waitingForKeyframe = false
+        }
+        // Si llega un keyframe nuevo y había frames viejos acumulados, saltamos directo al keyframe limpio
+        if (isKey && queue.size >= 3) {
+            queue.clear()
+        } else if (queue.size >= 18) {
+            // Solo ante atraso real (>600ms) vaciamos y esperamos el próximo keyframe (evita pantalla verde)
+            queue.clear()
+            if (!isKey) {
+                waitingForKeyframe = true
+                return
+            }
+        }
         queue.offer(data)
     }
 
@@ -113,6 +154,7 @@ class H264VideoDecoder {
 
     fun stop() {
         running = false
+        waitingForKeyframe = false
         try { thread?.join(500) } catch (_: Exception) {}
         thread = null
         try { codec?.stop() } catch (_: Exception) {}

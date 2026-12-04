@@ -2,12 +2,15 @@ package com.dron.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
@@ -61,6 +64,18 @@ data class DisconnectReport(
             append("Última telemetría: ").append(parts.joinToString(" | "))
         }
     }
+    /** Mensaje compacto ASCII (< 160 caracteres) para enviar en 1 solo SMS GSM-7 compatible con cualquier operador. */
+    fun smsMessage(): String = buildString {
+        append("DRONAU: Dron desconectado")
+        battery?.let { append(" (Bat ").append(it).append("%)") }
+        append(". ")
+        if (latitude != null && longitude != null) {
+            val coords = String.format(Locale.US, "%.6f,%.6f", latitude, longitude)
+            append("GPS: ").append(coords).append(" https://maps.google.com/?q=").append(coords)
+        } else {
+            append("Sin senal GPS (activar Ubicacion en el celular).")
+        }
+    }
 }
 
 /**
@@ -70,7 +85,8 @@ data class DisconnectReport(
 class GpsLocationManager(
     private val context: Context,
     private val onLocationUpdated: (Location?) -> Unit,
-    private val onDisconnectReport: (DisconnectReport) -> Unit
+    private val onDisconnectReport: (DisconnectReport) -> Unit,
+    private val onSmsStatus: (String) -> Unit = {}
 ) {
 
     companion object {
@@ -83,6 +99,7 @@ class GpsLocationManager(
         private const val KEY_LAST_REASON = "last_lost_reason"
         private const val CHANNEL_ID = "dron_gps_lost"
         private const val NOTIF_ID = 7001
+        private const val ACTION_SMS_SENT = "com.dron.app.SMS_SENT"
     }
 
     private val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
@@ -243,7 +260,7 @@ class GpsLocationManager(
                     smsError = null
                 )
                 try {
-                    sendSms(phone, tmpReport.shareMessage())
+                    sendSms(phone, tmpReport.smsMessage())
                     smsSentTo = phone
                 } catch (e: Exception) {
                     smsError = e.message ?: "Error al enviar SMS"
@@ -276,11 +293,43 @@ class GpsLocationManager(
             @Suppress("DEPRECATION")
             SmsManager.getDefault()
         }
-        val parts = smsManager.divideMessage(message)
-        if (parts.size > 1) {
-            smsManager.sendMultipartTextMessage(phone, null, parts, null, null)
-        } else {
-            smsManager.sendTextMessage(phone, null, message, null, null)
+        val action = "${ACTION_SMS_SENT}_${System.currentTimeMillis()}"
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                try { context.unregisterReceiver(this) } catch (_: Exception) {}
+                val statusMsg = when (resultCode) {
+                    Activity.RESULT_OK -> "SMS enviado correctamente a $phone"
+                    SmsManager.RESULT_ERROR_NO_SERVICE -> "SMS falló: sin señal celular"
+                    SmsManager.RESULT_ERROR_RADIO_OFF -> "SMS falló: modo avión activado"
+                    else -> "SMS bloqueado o rechazado por operador/MIUI (cód. $resultCode). Usá 'Abrir app SMS'."
+                }
+                onSmsStatus(statusMsg)
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, IntentFilter(action), Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                context.registerReceiver(receiver, IntentFilter(action))
+            }
+        } catch (_: Exception) {}
+
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val sentIntent = PendingIntent.getBroadcast(context, 0, Intent(action), flags)
+        smsManager.sendTextMessage(phone, null, message, sentIntent, null)
+    }
+
+    fun openSmsApp(phone: String, report: DisconnectReport) {
+        val uri = Uri.parse("smsto:${Uri.encode(phone)}")
+        val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
+            putExtra("sms_body", report.smsMessage())
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            shareCoordinates(report)
         }
     }
 

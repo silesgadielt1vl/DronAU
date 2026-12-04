@@ -245,7 +245,7 @@ class TelloClient(private val network: Network?) {
         videoFrames = 0
         val s = newSocket(VIDEO_PORT)
         s.soTimeout = 2000
-        try { s.receiveBufferSize = 1024 * 1024 } catch (_: Exception) {}
+        try { s.receiveBufferSize = 2 * 1024 * 1024 } catch (_: Exception) {}
         videoSocket = s
         videoRunning = true
         Thread({
@@ -281,7 +281,10 @@ class TelloClient(private val network: Network?) {
                     if (!videoRunning) break
                 }
             }
-        }, "tello-video-rx").apply { isDaemon = true }.start()
+        }, "tello-video-rx").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+        }.start()
     }
 
     fun stopVideo() {

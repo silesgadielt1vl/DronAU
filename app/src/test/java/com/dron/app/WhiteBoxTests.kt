@@ -34,6 +34,7 @@ class WhiteBoxTests {
         assertEquals(VoiceAction.START_VIDEO, VoiceCommandManager.matchCommand(listOf("iniciar análisis"))?.first)
         assertEquals(VoiceAction.STOP_VIDEO, VoiceCommandManager.matchCommand(listOf("detener video"))?.first)
         assertEquals(VoiceAction.VIDEO_TOGGLE, VoiceCommandManager.matchCommand(listOf("video"))?.first)
+        assertEquals(VoiceAction.TAKEOFF, VoiceCommandManager.matchCommand(listOf("Al infinito y más allá"))?.first)
         assertEquals(VoiceAction.TAKEOFF, VoiceCommandManager.matchCommand(listOf("despegar"))?.first)
         assertEquals(VoiceAction.LAND, VoiceCommandManager.matchCommand(listOf("aterrizar"))?.first)
         assertEquals(VoiceAction.FOLLOW_ON, VoiceCommandManager.matchCommand(listOf("activar seguimiento"))?.first)
@@ -92,10 +93,10 @@ class WhiteBoxTests {
     }
 
     @Test
-    fun follow_personaCentradaADistanciaIdealDevuelveCeroEnLos4Ejes() {
+    fun follow_personaCentradaADistanciaDeUnMetroDevuelveCeroEnLos4Ejes() {
         val ctrl = AutoFollowController()
-        // Cuadro 240x180, centro (120, 90), alto 94 px (~52% = targetHeightRatio)
-        val cmd = ctrl.compute(rect(95, 43, 145, 137), 240, 180)
+        // Cuadro 240x180, centro (120, 90), alto 148 px (~82% = distancia ~1 metro)
+        val cmd = ctrl.compute(rect(95, 16, 145, 164), 240, 180)
         assertEquals(0, cmd.lr)
         assertEquals(0, cmd.fb)
         assertEquals(0, cmd.ud)
@@ -103,21 +104,21 @@ class WhiteBoxTests {
     }
 
     @Test
-    fun follow_personaLejosAvanzaYPersonaCercaRetrocede() {
+    fun follow_personaLejosSeAcercaHastaUnMetroYSiEstaPegadaRetrocedeSuave() {
         val ctrl = AutoFollowController()
-        // Persona centrada pero lejos (alto 36 px = 20% < 52%) -> debe avanzar (fb > 0)
+        // Persona centrada a ~2 metros (alto 90 px = 50% < 72%) -> debe AVANZAR (fb > 0)
         var cmd = FollowCommand(0, 0, 0, 0)
         repeat(20) {
-            cmd = ctrl.compute(rect(105, 72, 135, 108), 240, 180)
+            cmd = ctrl.compute(rect(95, 45, 145, 135), 240, 180)
         }
-        assertTrue("Debe avanzar (fb > 0) cuando la persona se aleja (fue ${cmd.fb})", cmd.fb in 15..32)
+        assertTrue("Debe acercarse (fb > 0) cuando la persona está a ~2m (fue ${cmd.fb})", cmd.fb in 15..32)
 
-        // Persona muy cerca (alto 150 px = 83% > 52%) -> debe retroceder (fb < 0)
+        // Persona pegada al dron (alto 176 px = 98% > 92%) -> retrocede suave (fb < 0)
         ctrl.reset()
         repeat(20) {
-            cmd = ctrl.compute(rect(80, 15, 160, 165), 240, 180)
+            cmd = ctrl.compute(rect(80, 2, 160, 178), 240, 180)
         }
-        assertTrue("Debe retroceder (fb < 0) cuando la persona se acerca mucho (fue ${cmd.fb})", cmd.fb in -32..-15)
+        assertTrue("Debe retroceder suave (fb < 0) solo si está pegada (fue ${cmd.fb})", cmd.fb in -15..-5)
     }
 
     @Test
@@ -230,6 +231,12 @@ class WhiteBoxTests {
         assertTrue(msg.contains("Coordenadas GPS: -34.524102, -58.547218"))
         assertTrue(msg.contains("Precisión: ±5 m"))
         assertTrue(msg.contains("Batería: 62% | Altura: 110 cm"))
+
+        // SMS debe entrar en 1 solo segmento GSM-7 ASCII (<= 160 caracteres, sin tildes)
+        val sms = rep.smsMessage()
+        assertTrue("SMS debe ser <= 160 chars (fue ${sms.length})", sms.length <= 160)
+        assertTrue("SMS debe ser ASCII puro", sms.all { it.code in 32..126 })
+        assertTrue(sms.contains("https://maps.google.com/?q=-34.524102,-58.547218"))
     }
 
     @Test

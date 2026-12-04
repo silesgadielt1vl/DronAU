@@ -270,7 +270,12 @@ class VoiceCommandManager(
             }
 
             // 5) Despegar
-            if (hasAny(t, "despegar", "despega", "despegue", "volar", "subir")) {
+            if (hasAny(
+                    t,
+                    "al infinito y mas alla", "infinito y mas alla", "al infinito",
+                    "despegar", "despega", "despegue", "volar", "subir"
+                )
+            ) {
                 return VoiceAction.TAKEOFF
             }
 
