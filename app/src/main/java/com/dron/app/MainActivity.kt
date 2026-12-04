@@ -604,7 +604,8 @@ class MainActivity : FragmentActivity() {
     private fun executeVoiceAction(action: VoiceAction, spoken: String) {
         tvVoz.text = "Voz: \"$spoken\" → ${action.label}"
         when (action) {
-            VoiceAction.CONNECT -> if (btnConn.isEnabled) onConnect()
+            VoiceAction.CONNECT -> if (!connected && btnConn.isEnabled) onConnect()
+            VoiceAction.DISCONNECT -> if (connected) onDisconnectManual()
             VoiceAction.START_VIDEO -> if (!analyzing && btnVideo.isEnabled) onStartVideo()
             VoiceAction.STOP_VIDEO -> if (analyzing) stopVideo()
             VoiceAction.VIDEO_TOGGLE -> if (analyzing) stopVideo() else if (btnVideo.isEnabled) onStartVideo()
@@ -724,7 +725,7 @@ class MainActivity : FragmentActivity() {
             textSize = 14f
         })
         val input = EditText(this).apply {
-            hint = "Tu número (ej: 1123456789)"
+            hint = "Ej: 1130759050 (sin 0, sin 15, sin +54)"
             inputType = InputType.TYPE_CLASS_PHONE
             setText(gpsManager.getEmergencyPhone())
         }
@@ -887,9 +888,12 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    /** Desconexión manual desde el botón verde "DESCONECTAR" (no dispara alerta de pérdida). */
+    /** Desconexión manual desde el botón verde "DESCONECTAR" o por voz ("desconectar"): también envía ubicación GPS. */
     private fun onDisconnectManual() {
         if (!connected) return
+        val lastBat = client?.lastBattery
+        val lastH = client?.lastHeightCm
+
         connected = false
         ui.removeCallbacks(batteryRunnable)
         btnLandQuick.visibility = View.GONE
@@ -908,7 +912,8 @@ class MainActivity : FragmentActivity() {
         netCb?.let { try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {} }
         netCb = null
         try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
-        setStatus("Desconectado")
+        setStatus("Desconectado — enviando ubicación GPS")
+        gpsManager.onDroneDisconnected("Desconexión del dron", lastBat, lastH)
     }
 
     /** Se dispara cuando se corta la conexión con el dron (por Wi-Fi o pérdida de respuesta). */
@@ -959,6 +964,21 @@ class MainActivity : FragmentActivity() {
             }
         }
         onError = { msg -> setStatus("Error de video: $msg") }
+        onFatalRestart = {
+            ui.post {
+                if (!analyzing) return@post
+                val st = surfaceTex ?: tv.surfaceTexture ?: return@post
+                try {
+                    decoder?.stop()
+                    val fresh = createDecoder()
+                    fresh.start(st)
+                    decoder = fresh
+                    setStatus("Video en vivo (reconectado)")
+                } catch (e: Exception) {
+                    setStatus("Error de video: ${e.message ?: "reinicio fallido"}")
+                }
+            }
+        }
     }
 
     private fun onStartVideo() {

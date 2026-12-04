@@ -151,7 +151,8 @@ class GpsLocationManager(
     fun getEmergencyPhone(): String = prefs.getString(KEY_PHONE, "")?.trim().orEmpty()
 
     fun setEmergencyPhone(phone: String) {
-        prefs.edit().putString(KEY_PHONE, phone.trim()).apply()
+        val cleaned = phone.trim().replace(" ", "").replace("-", "")
+        prefs.edit().putString(KEY_PHONE, cleaned).apply()
     }
 
     fun getSavedLastLostReport(): DisconnectReport? {
@@ -288,10 +289,19 @@ class GpsLocationManager(
 
     private fun sendSms(phone: String, message: String) {
         val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            context.getSystemService(SmsManager::class.java)
+            val base = context.getSystemService(SmsManager::class.java)
+            val subId = SmsManager.getDefaultSmsSubscriptionId()
+            if (subId != android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                base.createForSubscriptionId(subId)
+            } else base
         } else {
+            val subId = SmsManager.getDefaultSmsSubscriptionId()
             @Suppress("DEPRECATION")
-            SmsManager.getDefault()
+            if (subId != android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                SmsManager.getSmsManagerForSubscriptionId(subId)
+            } else {
+                SmsManager.getDefault()
+            }
         }
         val action = "${ACTION_SMS_SENT}_${System.currentTimeMillis()}"
         val receiver = object : BroadcastReceiver() {

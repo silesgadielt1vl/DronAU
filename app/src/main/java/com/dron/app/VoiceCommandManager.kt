@@ -11,6 +11,7 @@ import java.util.Locale
 
 enum class VoiceAction(val label: String) {
     CONNECT("Conectar al Tello"),
+    DISCONNECT("Desconectar"),
     START_VIDEO("Iniciar análisis de video"),
     STOP_VIDEO("Detener análisis de video"),
     VIDEO_TOGGLE("Análisis de video"),
@@ -221,9 +222,14 @@ class VoiceCommandManager(
         }
 
         private fun matchSingle(t: String): VoiceAction? {
-            // 0) Guardas de seguridad contra negaciones o comandos opuestos
-            if (hasAny(t, "desconectar", "desconecta", "no despegar", "no despega", "no volar", "no subir", "no aterrizar")) {
+            // 0) Guardas de seguridad contra negaciones
+            if (hasAny(t, "no despegar", "no despega", "no volar", "no subir", "no aterrizar")) {
                 return null
+            }
+
+            // 0.5) Desconectar (evaluado antes que conectar)
+            if (hasAny(t, "desconectar al tello", "desconectar tello", "desconectar dron", "desconectar", "desconecta", "cortar conexion")) {
+                return VoiceAction.DISCONNECT
             }
 
             // 1) Pantalla completa (primero salir para no confundir con entrar)

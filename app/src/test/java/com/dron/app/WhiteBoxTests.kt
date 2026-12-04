@@ -31,6 +31,8 @@ class WhiteBoxTests {
     @Test
     fun voice_matchCommand_cubreTodosLosBotones() {
         assertEquals(VoiceAction.CONNECT, VoiceCommandManager.matchCommand(listOf("conectar al tello"))?.first)
+        assertEquals(VoiceAction.DISCONNECT, VoiceCommandManager.matchCommand(listOf("desconectar"))?.first)
+        assertEquals(VoiceAction.DISCONNECT, VoiceCommandManager.matchCommand(listOf("desconectar tello"))?.first)
         assertEquals(VoiceAction.START_VIDEO, VoiceCommandManager.matchCommand(listOf("iniciar análisis"))?.first)
         assertEquals(VoiceAction.STOP_VIDEO, VoiceCommandManager.matchCommand(listOf("detener video"))?.first)
         assertEquals(VoiceAction.VIDEO_TOGGLE, VoiceCommandManager.matchCommand(listOf("video"))?.first)
@@ -74,7 +76,6 @@ class WhiteBoxTests {
     @Test
     fun voice_matchCommand_evitaFalsosPositivosPorSubcadenaYNegaciones() {
         // Regresión de seguridad: subcadenas dentro de otras palabras NO deben activar botones
-        assertNull(VoiceCommandManager.matchCommand(listOf("desconectar")))
         assertNull(VoiceCommandManager.matchCommand(listOf("conseguir")))
         assertNull(VoiceCommandManager.matchCommand(listOf("trabajar")))
         assertNull(VoiceCommandManager.matchCommand(listOf("no despegar")))

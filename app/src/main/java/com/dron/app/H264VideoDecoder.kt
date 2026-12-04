@@ -25,6 +25,7 @@ class H264VideoDecoder {
 
     var onFirstFrame: (() -> Unit)? = null
     var onError: ((String) -> Unit)? = null
+    var onFatalRestart: (() -> Unit)? = null
 
     @Volatile var decodedFrames = 0L
         private set
@@ -143,8 +144,24 @@ class H264VideoDecoder {
                         }
                     } else break
                 }
+            } catch (e: MediaCodec.CodecException) {
+                if (!running) break
+                // Error transitorio o paquete H.264 corrupto: limpiamos y esperamos próximo keyframe sin morir
+                if (e.isTransient || e.isRecoverable) {
+                    try {
+                        c.flush()
+                        queue.clear()
+                        waitingForKeyframe = true
+                    } catch (_: Exception) {
+                        onFatalRestart?.invoke()
+                        break
+                    }
+                } else {
+                    onFatalRestart?.invoke()
+                    break
+                }
             } catch (e: IllegalStateException) {
-                if (running) onError?.invoke("decoder: ${e.message}")
+                if (running) onFatalRestart?.invoke()
                 break
             } catch (_: Exception) {
                 // frame corrupto: se ignora y se sigue
